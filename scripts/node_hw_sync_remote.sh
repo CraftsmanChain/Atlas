@@ -23,7 +23,7 @@ rsync -a --rsh="$rsync_rsh" configs/node-hw-mem-platforms.tsv "$remote_ssh:$remo
 # memory plan v1.2: replacement template + Redfish poll units (to be installed on 10.80.32.234, see the plan doc)
 atlas_ssh "$remote_ssh" "mkdir -p '$remote_root/deploy/node-hw' /data/atlas-research/node-hw-redfish"
 rsync -a --rsh="$rsync_rsh" deploy/node-hw/dimm-replacement-template.tsv deploy/node-hw/atlas-redfish-mem.service deploy/node-hw/atlas-redfish-mem.timer \
-  deploy/node-hw/atlas-node-hw-collect.service deploy/node-hw/atlas-node-hw-collect.timer "$remote_ssh:$remote_root/deploy/node-hw/"
+  deploy/node-hw/atlas-node-hw-collect.service deploy/node-hw/atlas-node-hw-collect.timer deploy/node-hw/atlas-redfish-pull.service deploy/node-hw/atlas-redfish-pull.timer "$remote_ssh:$remote_root/deploy/node-hw/"
 rsync -a --rsh="$rsync_rsh" deploy/node-hw/pubkey-b-2026-11-23.txt "$remote_ssh:$remote_root/reports/node-hw/"
 atlas_ssh "$remote_ssh" "chmod 755 '$remote_root'/scripts/node_hw_daily_collect.sh '$remote_root'/scripts/node_add_pubkey.sh '$remote_root'/scripts/node_hw_redfish_daily.sh; \
   echo exclude: \$(grep -vc '^#' '$remote_root/configs/node-hw-exclude.tsv') ips"

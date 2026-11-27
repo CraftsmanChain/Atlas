@@ -74,6 +74,19 @@ while IFS=$'\t' read -r ip ent used full; do
     echo "##SEL"; timeout 240 ipmitool sel elist 2>&1;
     echo "##SELRAW"; timeout 300 ipmitool -v sel elist 2>/dev/null | awk -F" *: " "/^SEL Record ID/{id=\$2; st=sn=\"\"} /^ Sensor Type/{st=\$2} /^ Sensor Number/{sn=\$2} /^ Event Data/{if(st ~ /^Memory/) print id\"\t\"sn\"\t\"\$2}";
     echo "##END"' > "$f" 2>&1 || true
+  # 2026-11-27: GOOXI BMC with a full SEL lists nothing (Get SEL Entry 0x0000 -> 0xCB) although every record is
+  # readable by id. Fall back to the id walk (node_hw_sel_walk.sh); accepted only if it read >= 95% of Entries.
+  if grep -q '^##END$' "$f" && [ "$(sec "$f" SEL | grep -c '|')" -eq 0 ] && [ "${ent:-0}" -gt 0 ]; then
+    wd="$d/$TS.walk"; read -r _ went wn _ < <(bash "$SCRIPTS/node_hw_sel_walk.sh" "$ip" "$wd" 2>/dev/null || echo "x 0 0 0")
+    if [ "${wn:-0}" -gt 0 ] && [ $((wn * 100)) -ge $((${went:-0} * 95)) ]; then
+      { echo "##SELINFO"; sec "$f" SELINFO; echo "#walk read=$wn entries=$went archive=$wd/$ip.walk.txt.gz sha256=$(cat "$wd/$ip.walk.txt.gz.sha256")"
+        echo "##SEL"; LC_ALL=C awk -F'\t' '{printf "%4s | %s | %s | %s | %s | %s\n", $2, $3, $4, $5, $6, $7}' "$wd/$ip.sel.tsv"
+        echo "##SELRAW"; cut -f2- "$wd/$ip.selraw.tsv"; echo "##END"; } > "$f.walk" && mv "$f.walk" "$f"
+      log "$ip elist empty with $went entries: id walk read $wn records"
+    else
+      log "$ip elist empty and id walk read ${wn:-0}/${went:-?} records"
+    fi
+  fi
   if grep -q '^##END$' "$f" && [ "$(sec "$f" SEL | grep -c '|')" -gt 0 ]; then
     sha256sum "$f" | cut -d' ' -f1 > "$f.sha256"; log "$ip part1 archived: $(sec "$f" SEL | grep -c '|') records"
     printf '%s\t%s\t%s\t%s\t%s\n' "$ip" "$ent" "$used" "$full" "$f" >> "$WORK/archived.tsv"
@@ -138,7 +151,16 @@ while IFS=$'\t' read -r ip ent used full f nm; do
   timeout 300 "${SSH[@]}" "root@$ip" "bash -s -- $maxid" > "$f2" 2>&1 <<REMOTE || true
 export LC_ALL=C; M=\$1
 HEXFN='$HEXFN'
-timeout 240 ipmitool sel elist > /tmp/.atlas_rot 2>&1 || exit 3
+timeout 240 ipmitool sel elist > /tmp/.atlas_rot 2>/tmp/.atlas_rot.err || true
+if ! grep -q '|' /tmp/.atlas_rot; then
+  # full GOOXI SEL lists nothing: read ids above part1 up to the last record by id (see node_hw_sel_walk.sh)
+  set -- \$(ipmitool raw 0x0a 0x43 0x00 0x00 0xff 0xff 0x00 0xff 2>/dev/null); [ \$# -ge 4 ] || exit 3
+  L=\$((16#\$4\$3)); : > /tmp/.atlas_rot
+  if [ \$L -gt \$M ]; then ids=\$(seq \$((M + 1)) \$L | head -2000 | awk '{printf "0x%04x ", \$1}')
+    ipmitool sel get \$ids 2>/dev/null | awk -F' *: ' 'function fl(){ if(id!=""){split(ts,t," "); s=st; if(sn!="" && sn!="00") s=st" #0x"sn; printf "%4s | %s | %s | %s | %s | %s\n", id, t[1], t[2], s, de, (dr ~ /Deassertion/ ? "Deasserted" : "Asserted")}; id=""}
+      /^SEL Record ID/{fl(); id=tolower(\$2); sub(/^0+/,"",id)} /^ *Timestamp/{ts=\$2} /^ *Sensor Type/{st=\$2} /^ *Sensor Number/{sn=tolower(\$2)} /^ *Event Direction/{dr=\$2} /^ *Description/{de=\$2} END{fl()}' > /tmp/.atlas_rot
+  fi
+fi
 echo '##SEL'; awk -F'|' -v m=\$M "\$HEXFN"' {x=\$1; gsub(/ /,"",x); if(hex(x)>m) print}' /tmp/.atlas_rot
 echo '##SELRAW'
 awk -F'|' -v m=\$M "\$HEXFN"' {x=\$1; gsub(/ /,"",x); if(hex(x)>m && \$4 ~ /Memory/) print x}' /tmp/.atlas_rot | head -500 | while read id; do

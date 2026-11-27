@@ -1,0 +1,8 @@
+[Unit]
+Description=Pull the daily Redfish memory poll result from 10.80.32.234 (deploy node side; Q3 fallback while 234 has no key to push)
+
+[Service]
+Type=oneshot
+# 234 runs atlas-redfish-mem at 01:00; the 01:40 fleet collection copies node-hw-redfish/redfish-mem-<day>.json into <day>/
+ExecStart=/bin/bash -c 'd=$(TZ=Asia/Shanghai date +%%F); rsync -a -e "ssh -o BatchMode=yes -o ConnectTimeout=10" "root@10.80.32.234:/var/lib/atlas-redfish/redfish-mem-$d.json*" /data/atlas-research/node-hw-redfish/'
+TimeoutStartSec=5min

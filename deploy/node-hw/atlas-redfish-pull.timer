@@ -1,0 +1,10 @@
+[Unit]
+Description=Pull Redfish memory poll result from 10.80.32.234 at 01:35 (before the 01:40 fleet collection)
+
+[Timer]
+OnCalendar=*-*-* 01:35:00
+Persistent=true
+Unit=atlas-redfish-pull.service
+
+[Install]
+WantedBy=timers.target
