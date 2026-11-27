@@ -150,9 +150,11 @@ has dmidecode && T 20 dmidecode dmidecode -t 17 2>/dev/null | awk -F': ' '
   /^\tConfigured (Memory|Clock) Speed:/{cs=$2} /^\tRank:/{rk=$2}
   END{out()}' | grep -v "No Module Installed"
 echo "##EDAC"
-for f in /sys/devices/system/edac/mc/mc*/dimm*/dimm_ce_count; do
+# amd64_edac (Rome/Milan, and Turin on kernels >= 6.x) exposes rank*/ instead of dimm*/ (2026-11-27)
+for f in /sys/devices/system/edac/mc/mc*/dimm*/dimm_ce_count /sys/devices/system/edac/mc/mc*/rank*/dimm_ce_count; do
   [ -f "$f" ] || continue; d=$(dirname "$f"); echo "$(cat $d/dimm_label 2>/dev/null)	ce=$(cat $f)	ue=$(cat $d/dimm_ue_count 2>/dev/null)"
 done
+for m in /sys/devices/system/edac/mc/mc*; do [ -f "$m/ce_count" ] && echo "#mc $(basename $m)	$(cat $m/mc_name 2>/dev/null)	ce=$(cat $m/ce_count)	ue=$(cat $m/ue_count 2>/dev/null)"; done
 echo "##MEM"
 grep -E "^(MemTotal|HardwareCorrupted)" /proc/meminfo
 if [ -f /var/log/kern.log ]; then

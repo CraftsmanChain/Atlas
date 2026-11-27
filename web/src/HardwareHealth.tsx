@@ -266,26 +266,33 @@ function Overview({ fleet, tx, kind, drill, setDrill }: { fleet: Fleet; tx: Tx; 
   const ceNodes = fleet.memory.filter(x => (x.ce_30d || 0) > 0).length;
   const rules = Object.entries(fleet.summary.memory.by_rule).sort((a, b) => b[1] - a[1]);
   const max = Math.max(1, ...rules.map(r => r[1]));
-  return <section className="hf-overview">
-    <div className="hf-kpis">
-      {([
-        [tx('节点数', 'Nodes'), fleet.summary.memory.nodes, undefined, null],
-        [tx('内存条数', 'DIMMs'), fleet.summary.memory.dimms, undefined, null],
-        [tx('严重', 'Critical'), m.critical, 'critical', (x: Memory) => x.level === 'critical'],
-        [tx('警告', 'Warning'), m.warning, 'warning', (x: Memory) => x.level === 'warning'],
-        [tx('关注', 'Attention'), m.attention, 'attention', (x: Memory) => x.level === 'attention'],
-        [tx('30 天 UE 节点', 'UE nodes (30d)'), ue30, 'critical', (x: Memory) => (x.ue_30d || 0) > 0],
-        [tx('坏页隔离节点', 'Pages offlined'), corrupted, 'critical', (x: Memory) => (x.hw_corrupted_kb || 0) > 0],
-        [tx('30 天 CE 节点', 'CE nodes (30d)'), ceNodes, undefined, (x: Memory) => (x.ce_30d || 0) > 0],
-      ] as [string, number, string | undefined, ((x: Memory) => boolean) | null][]).map(([label, n, tone, test]) => <Kpi key={label} label={label} value={n} tone={n ? tone : undefined} active={on(label)} onClick={test ? () => pick({ label, mem: test }) : undefined} />)}
-      {ms.quality && <Kpi label={tx('条级警告', 'DIMM warnings')} value={ms.quality.dimm_warnings} tone={ms.quality.dimm_warnings ? 'warning' : undefined} active={on(tx('条级警告', 'DIMM warnings'))} onClick={() => pick({ label: tx('条级警告', 'DIMM warnings'), mem: x => (x.dimm_warnings || 0) > 0 })} />}
+  const obs = ms.observability;
+  const obsTotal = obs ? Math.max(1, obs.full + obs.limited + obs.blind) : 1;
+  const obsCodes = Object.entries(ms.observability_by_code || {}).sort((a, b) => b[1] - a[1]);
+  const obsMax = Math.max(1, ...obsCodes.map(r => r[1]));
+  const kpi = (label: string, n: number, tone: string | undefined, test: ((x: Memory) => boolean) | null) => <Kpi key={label} label={label} value={n} tone={n ? tone : undefined} active={on(label)} onClick={test ? () => pick({ label, mem: test }) : undefined} />;
+  return <section className="hf-overview hf-overview-mem">
+    <div className="hf-kpis hf-kpis-strip hf-span">
+      {kpi(tx('节点数', 'Nodes'), ms.nodes, undefined, null)}
+      {kpi(tx('内存条数', 'DIMMs'), ms.dimms, undefined, null)}
+      <i className="hf-kpi-sep" aria-hidden="true" />
+      {kpi(tx('严重', 'Critical'), m.critical, 'critical', x => x.level === 'critical')}
+      {kpi(tx('警告', 'Warning'), m.warning, 'warning', x => x.level === 'warning')}
+      {kpi(tx('关注', 'Attention'), m.attention, 'attention', x => x.level === 'attention')}
+      <i className="hf-kpi-sep" aria-hidden="true" />
+      {ms.quality && kpi(tx('条级警告', 'DIMM warnings'), ms.quality.dimm_warnings, 'warning', x => (x.dimm_warnings || 0) > 0)}
+      {kpi(tx('30 天 UE 节点', 'UE nodes (30d)'), ue30, 'critical', x => (x.ue_30d || 0) > 0)}
+      {kpi(tx('坏页隔离节点', 'Pages offlined'), corrupted, 'critical', x => (x.hw_corrupted_kb || 0) > 0)}
+      {kpi(tx('30 天 CE 节点', 'CE nodes (30d)'), ceNodes, undefined, x => (x.ce_30d || 0) > 0)}
     </div>
-    {ms.observability && <div className="hf-chart hf-span"><h3>{tx('可观测性', 'Observability')}<small>{tx(`没看见 ≠ 正常。CE 可见平台 ${ms.ce_visible_nodes ?? 0} 台（${Math.round((ms.ce_visible_ratio || 0) * 100)}%）、${ms.ce_visible_dimms ?? 0} 根条；其余平台只能看到不可纠正错误、禁用和坏页${ms.platform_matrix ? ` · 矩阵 ${ms.platform_matrix}` : ''}`, `Not seen ≠ healthy. CE-visible platforms: ${ms.ce_visible_nodes ?? 0} nodes (${Math.round((ms.ce_visible_ratio || 0) * 100)}%); other platforms show only UE, disabled DIMMs and bad pages`)}</small></h3>
-      <div className="hf-kpis">{(['full', 'limited', 'blind'] as ObsLevel[]).map(k => { const label = { full: tx('完整', 'Full'), limited: tx('受限', 'Limited'), blind: tx('不可见', 'Blind') }[k]; const lab = tx(`可观测性：${label}`, `Observability: ${label}`); return <Kpi key={k} label={lab} value={ms.observability![k]} tone={k === 'full' ? undefined : 'attention'} active={on(lab)} onClick={() => pick({ label: lab, mem: x => x.observability?.level === k })} />; })}</div>
-      <div className="hf-hbars">{Object.entries(ms.observability_by_code || {}).sort((a, b) => b[1] - a[1]).map(([code, n]) => { const label = obsCodeText(code, tx); const mx = Math.max(1, ...Object.values(ms.observability_by_code || {})); return <button type="button" key={code} className={on(label) ? 'active' : ''} onClick={() => pick({ label, mem: x => (x.observability?.codes || []).includes(code) })}><span>{label}</span><i style={{ width: `${n / mx * 100}%` }} /><b>{n}</b></button>; })}</div></div>}
-    <div className="hf-chart"><h3>{tx('规则命中分布', 'Rule hits')}<small>{tx('按节点计，点击查看', 'nodes per rule, click to drill')}</small></h3>
-      <div className="hf-hbars">{rules.map(([code, n]) => { const label = ruleText(code, tx); return <button type="button" key={code} className={on(label) ? 'active' : ''} onClick={() => pick({ label, mem: x => x.hits.includes(code) })}><span>{label}</span><i style={{ width: `${n / max * 100}%` }} /><b>{n}</b></button>; })}{rules.length === 0 && <span className="hf-zero">{tx('无命中', 'No hits')}</span>}</div></div>
-    {ms.quality && <p className="hf-note">{tx(`告警质量：条级警告较上一快照新增 ${ms.quality.new_dimm_warnings}（7 天 ${ms.quality.new_dimm_warnings_7d}，目标每周 ≤5）；节点级警告/严重新增 ${ms.quality.new_node_warnings}（7 天 ${ms.quality.new_node_warnings_7d}，目标每周 ≤10）${ms.recon ? `；BMC 计数对账 ${ms.recon.ok}/${ms.recon.compared} 一致` : ''}。`, `Alert quality: new DIMM warnings ${ms.quality.new_dimm_warnings} (7d ${ms.quality.new_dimm_warnings_7d}, target ≤5/week); new node warnings ${ms.quality.new_node_warnings} (7d ${ms.quality.new_node_warnings_7d}, target ≤10/week)${ms.recon ? `; BMC counter reconciliation ${ms.recon.ok}/${ms.recon.compared} match` : ''}.`)}</p>}
+    <div className="hf-chart"><h3>{tx('规则命中分布', 'Rule hits')}<small>{tx('按节点计，点击筛选', 'nodes per rule, click to filter')}</small></h3>
+      <div className="hf-hbars">{rules.map(([code, n]) => { const label = ruleText(code, tx); return <button type="button" key={code} title={label} className={on(label) ? 'active' : ''} onClick={() => pick({ label, mem: x => x.hits.includes(code) })}><span>{label}</span><i style={{ width: `${n / max * 100}%` }} /><b>{n}</b></button>; })}{rules.length === 0 && <span className="hf-zero">{tx('无命中', 'No hits')}</span>}</div></div>
+    {obs && <div className="hf-chart"><h3>{tx('可观测性', 'Observability')}<small>{tx(`CE 可见 ${ms.ce_visible_nodes ?? 0} 台（${Math.round((ms.ce_visible_ratio || 0) * 100)}%）· ${ms.ce_visible_dimms ?? 0} 根条`, `CE visible on ${ms.ce_visible_nodes ?? 0} nodes (${Math.round((ms.ce_visible_ratio || 0) * 100)}%) · ${ms.ce_visible_dimms ?? 0} DIMMs`)}</small></h3>
+      <div className="hf-bar hf-obsbar" role="img" aria-label={tx(`完整 ${obs.full}，受限 ${obs.limited}，不可见 ${obs.blind}`, `full ${obs.full}, limited ${obs.limited}, blind ${obs.blind}`)}>{(['full', 'limited', 'blind'] as ObsLevel[]).filter(k => obs[k] > 0).map(k => <span key={k} className={`hf-seg hf-obsseg-${k}`} style={{ flexGrow: obs[k] / obsTotal }} />)}</div>
+      <ul className="hf-legend">{(['full', 'limited', 'blind'] as ObsLevel[]).map(k => { const name = { full: tx('完整', 'Full'), limited: tx('受限', 'Limited'), blind: tx('不可见', 'Blind') }[k]; const lab = tx(`可观测性：${name}`, `Observability: ${name}`); return <li key={k}><button type="button" className={on(lab) ? 'active' : ''} disabled={!obs[k]} onClick={() => pick({ label: lab, mem: x => x.observability?.level === k })}><i className={`hf-obsseg-${k}`} />{name}<b>{obs[k]}</b></button></li>; })}</ul>
+      <p className="hf-obs-hint">{tx('没看见 ≠ 正常：受限平台只能看到不可纠正错误、禁用和坏页。原因分布：', 'Not seen ≠ healthy: limited platforms only show UE, disabled DIMMs and bad pages. Reasons:')}</p>
+      <div className="hf-hbars">{obsCodes.map(([code, n]) => { const label = obsCodeText(code, tx); return <button type="button" key={code} title={label} className={on(label) ? 'active' : ''} onClick={() => pick({ label, mem: x => (x.observability?.codes || []).includes(code) })}><span>{label}</span><i className="hf-bar-muted" style={{ width: `${n / obsMax * 100}%` }} /><b>{n}</b></button>; })}</div></div>}
+    {ms.quality && <p className="hf-note hf-span">{tx(`告警质量：条级警告较上一快照新增 ${ms.quality.new_dimm_warnings}（7 天 ${ms.quality.new_dimm_warnings_7d}，目标每周 ≤5）；节点级警告/严重新增 ${ms.quality.new_node_warnings}（7 天 ${ms.quality.new_node_warnings_7d}，目标每周 ≤10）${ms.recon ? `；BMC 计数对账 ${ms.recon.ok}/${ms.recon.compared} 一致` : ''}${ms.platform_matrix ? ` · 可见性矩阵 ${ms.platform_matrix}` : ''}`, `Alert quality: new DIMM warnings ${ms.quality.new_dimm_warnings} (7d ${ms.quality.new_dimm_warnings_7d}, target ≤5/week); new node warnings ${ms.quality.new_node_warnings} (7d ${ms.quality.new_node_warnings_7d}, target ≤10/week)${ms.recon ? `; BMC counter reconciliation ${ms.recon.ok}/${ms.recon.compared} match` : ''}`)}</p>}
   </section>;
 }
 
@@ -331,15 +338,25 @@ function Facts({ items }: { items: [string, string | number][] }) {
   return <dl className="hf-facts">{items.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>;
 }
 function DimmList({ m, tx }: { m: Memory; tx: Tx }) {
+  const [all, setAll] = useState(false);
   const issues = m.dimm_issues || [];
   if (!issues.length) return <p className="hf-nolocate">{m.hw_corrupted_kb || m.mce || m.edac ? tx('内核侧信号，未定位到具体内存条（BMC SEL 无槽位记录）', 'Kernel-side signal; BMC SEL names no DIMM slot') : tx('BMC SEL 未记录槽位', 'BMC SEL names no slot')}</p>;
-  return <div className="hf-parts">{issues.map((e, i) => <div className={`hf-part${e.ue_30d || e.disabled_30d ? ' hot' : ''}`} key={`${e.slot}-${e.sensor}-${i}`}>
-    <div className="hf-part-id"><b>{e.mapped ? e.dmi_slot : e.slot || (e.sensor ? tx(`传感器 ${e.sensor}`, `Sensor ${e.sensor}`) : tx('未知槽位', 'Unknown slot'))}</b>{e.mapped && e.slot && e.slot !== e.dmi_slot && <small>{tx(`BMC 记为 ${e.slot}`, `BMC: ${e.slot}`)}</small>}</div>
-    {e.mapped ? <div className="hf-part-spec"><span>SN <code>{e.sn || '—'}</code></span><span>{[e.vendor, e.part, e.size, e.speed].filter(Boolean).join(' / ')}</span></div>
-      : <div className="hf-part-spec muted">{e.slot ? tx('SEL 槽位名缺通道信息，无法唯一对应 SN', 'SEL slot lacks channel; SN not unique') : tx('SEL 只给出传感器号，无法对应槽位', 'SEL gives only a sensor number')}</div>}
-    {(e.hits?.length || e.replaced || e.bmc_health) ? <div className="hf-part-spec">{(e.hits || []).map(h => <span key={h} className="hf-rule">{ruleText(h, tx)}</span>)}{e.bmc_health && <span className="hf-rule">{tx(`BMC 健康 ${e.bmc_health}`, `BMC health ${e.bmc_health}`)}</span>}{e.replaced && <span className="hf-rule">{tx(`已换下 ${e.replaced.date}${e.replaced.censored ? '（删失，不计正样本）' : ''}`, `Replaced ${e.replaced.date}${e.replaced.censored ? ' (censored)' : ''}`)}</span>}</div> : null}
-    <div className="hf-part-count">{[e.ue_30d ? tx(`UE ${e.ue_30d}（30 天）`, `UE ${e.ue_30d} (30d)`) : e.ue_total ? tx(`UE ${e.ue_total}（历史）`, `UE ${e.ue_total} (history)`) : '', e.disabled_30d ? tx(`禁用 ${e.disabled_30d}`, `disabled ${e.disabled_30d}`) : '', e.ce_30d ? tx(`CE ${e.ce_30d}（30 天）`, `CE ${e.ce_30d} (30d)`) : e.ce_total ? tx(`CE ${e.ce_total}（历史）`, `CE ${e.ce_total} (history)`) : ''].filter(Boolean).join('，')}<small>{e.first === e.last ? e.last : `${e.first} → ${e.last}`}</small></div>
-  </div>)}</div>;
+  const LIMIT = 3;
+  const shown = all ? issues : issues.slice(0, LIMIT);
+  return <div className="hf-parts">{shown.map((e, i) => {
+    const count = [e.ue_30d ? tx(`UE ${e.ue_30d}（30 天）`, `UE ${e.ue_30d} (30d)`) : e.ue_total ? tx(`UE ${e.ue_total}（历史）`, `UE ${e.ue_total} (history)`) : '', e.disabled_30d ? tx(`禁用 ${e.disabled_30d}`, `disabled ${e.disabled_30d}`) : '', e.ce_30d ? tx(`CE ${e.ce_30d}（30 天）`, `CE ${e.ce_30d} (30d)`) : e.ce_total ? tx(`CE ${e.ce_total}（历史）`, `CE ${e.ce_total} (history)`) : ''].filter(Boolean).join(' · ');
+    const spec = [e.vendor, e.part, e.size, e.speed].filter(Boolean).join(' / ');
+    return <div className={`hf-part hf-dimm${e.ue_30d || e.disabled_30d ? ' hot' : ''}`} key={`${e.slot}-${e.sensor}-${i}`}>
+      <div className="hf-part-head">
+        <b>{e.mapped ? e.dmi_slot : e.slot || (e.sensor ? tx(`传感器 ${e.sensor}`, `Sensor ${e.sensor}`) : tx('未知槽位', 'Unknown slot'))}</b>
+        <span className="hf-part-count">{count}</span>
+      </div>
+      {e.mapped ? <div className="hf-part-spec"><span>SN <code>{e.sn || '—'}</code></span>{spec && <span className="hf-part-model" title={spec}>{spec}</span>}</div>
+        : <div className="hf-part-spec muted">{e.slot ? tx('SEL 槽位名缺通道信息，无法唯一对应 SN', 'SEL slot lacks channel; SN not unique') : tx('SEL 只给出传感器号，无法对应槽位', 'SEL gives only a sensor number')}</div>}
+      <div className="hf-part-date">{e.first === e.last ? e.last : `${e.first} → ${e.last}`}{e.mapped && e.slot && e.slot !== e.dmi_slot && <span>{tx(`BMC 记为 ${e.slot}`, `BMC: ${e.slot}`)}</span>}</div>
+      {(e.hits?.length || e.replaced || e.bmc_health) ? <div className="hf-part-tags">{(e.hits || []).map(h => <span key={h} className="hf-rule">{ruleText(h, tx)}</span>)}{e.bmc_health && <span className="hf-rule">{tx(`BMC 健康 ${e.bmc_health}`, `BMC health ${e.bmc_health}`)}</span>}{e.replaced && <span className="hf-rule">{tx(`已换下 ${e.replaced.date}${e.replaced.censored ? '（删失，不计正样本）' : ''}`, `Replaced ${e.replaced.date}${e.replaced.censored ? ' (censored)' : ''}`)}</span>}</div> : null}
+    </div>;
+  })}{issues.length > LIMIT && <button type="button" className="hf-link hf-more" onClick={() => setAll(v => !v)}>{all ? tx('收起', 'Show less') : tx(`还有 ${issues.length - LIMIT} 根，展开`, `${issues.length - LIMIT} more`)}</button>}</div>;
 }
 function DiskPart({ d, tx }: { d: Disk; tx: Tx }) {
   return <div className="hf-parts"><div className={`hf-part${d.level === 'critical' ? ' hot' : ''}`}>
@@ -364,7 +381,7 @@ function RiskList({ fleet, tx, kind, drill, clearDrill }: { fleet: Fleet; tx: Tx
     {drill && <div className="hf-drillbar"><span>{tx('筛选', 'Filter')}<b>{drill.label}</b>{kind === 'disk' ? tx(`${n} 块盘 / ${uniqueIPs(ips).length} 节点`, `${n} disks / ${uniqueIPs(ips).length} nodes`) : tx(`${n} 节点`, `${n} nodes`)}</span><button type="button" className="hf-link" onClick={clearDrill}><X size={13} />{tx('清除筛选', 'Clear filter')}</button></div>}
     <div className="hf-toolbar"><label className="hf-search"><Search size={14} /><input value={q} onChange={e => setQ(e.target.value)} placeholder={kind === 'disk' ? tx('节点、型号、SN', 'Node, model, SN') : tx('节点、槽位、SN', 'Node, slot, SN')} /></label><select value={level} onChange={e => setLevel(e.target.value)} aria-label={tx('等级', 'Level')}><option value="">{tx('全部等级', 'All levels')}</option><option value="critical">{tx('严重', 'Critical')}</option><option value="warning">{tx('警告', 'Warning')}</option><option value="attention">{tx('关注', 'Attention')}</option></select><span>{tx(`${n} 项`, `${n} items`)}</span><IpListButton ips={ips} title={title} tx={tx} /></div>
     {n === 0 ? <div className="hf-empty"><ShieldAlert size={20} />{tx('没有命中规则的项', 'No rule hits')}</div> :
-    <div className="hf-scroll"><table className="hf-table hf-hits"><colgroup><col style={{ width: 76 }} /><col style={{ width: 190 }} /><col style={{ width: 170 }} /><col /><col style={{ width: 220 }} /></colgroup>
+    <div className="hf-scroll"><table className="hf-table hf-hits"><colgroup><col style={{ width: 72 }} /><col style={{ width: 190 }} /><col style={{ width: 210 }} /><col /><col style={{ width: 280 }} /></colgroup>
       <thead><tr><th>{tx('等级', 'Level')}</th><th>{tx('节点', 'Node')}</th><th>{tx('命中规则', 'Rule hits')}</th><th>{kind === 'disk' ? tx('问题硬盘（槽位 / SN / 型号与容量）', 'Disk (slot / SN / model & size)') : tx('问题内存条（槽位 / SN / 规格）', 'DIMM (slot / SN / spec)')}</th><th>{tx('证据', 'Evidence')}</th></tr></thead>
       <tbody>{kind === 'disk' ? disks.map(d => <tr key={`${d.ip}-${d.serial}-${d.dev}`}><td><LevelTag level={d.level} tx={tx} /></td><td><b>{d.ip}</b><small>{d.host}</small></td><td>{d.hits.map(h => <span key={h} className="hf-rule">{ruleText(h, tx)}</span>)}</td><td><DiskPart d={d} tx={tx} /></td><td><Facts items={diskEvidence(d, tx)} /></td></tr>)
         : mem.map(m => <tr key={m.ip}><td><LevelTag level={m.level} tx={tx} /></td><td><b>{m.ip}</b><small>{m.host}</small><small>{tx(`${m.dimms} 根，共 ${m.mem_gb} GB`, `${m.dimms} DIMMs, ${m.mem_gb} GB`)}</small><ObsTag o={m.observability} tx={tx} /></td><td>{m.hits.map(h => <span key={h} className="hf-rule">{ruleText(h, tx)}</span>)}</td><td><DimmList m={m} tx={tx} /></td><td><Facts items={memEvidence(m, tx)} /></td></tr>)}</tbody></table></div>}
