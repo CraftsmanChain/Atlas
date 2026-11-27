@@ -376,14 +376,30 @@ def _int(v):
 # ---------------------------------------------------------------- replacements (R-8)
 def dmidecode_swaps(ip, today, prev, day, valid_sn):
     """Same node, same slot (locator + bank), SN changed between the previous collected day and today (P-2)."""
+    # 2026-11-27: GOOXI locators repeat per channel ('DIMM 0'); days before 2026-11-25 have no bank column. Use the
+    # bank only when both days have it, skip locators that are not unique, and require the old SN to be gone from the
+    # node and the new SN to be new to it (a DIMM that only moved slots, or a re-ordered listing, is not a swap).
+    use_bank = all(d.get("bank") for d in prev) and all(d.get("bank") for d in today)
+    key = lambda d: (d["slot"], d.get("bank", "") if use_bank else "")  # noqa: E731
+    cnt_p, cnt_t = Counter(key(d) for d in prev), Counter(key(d) for d in today)
+    prev_sns, today_sns = {d["sn"] for d in prev}, {d["sn"] for d in today}
     out = []
-    pmap = {(d["slot"], d.get("bank", "")): d for d in prev}
+    pmap = {key(d): d for d in prev if cnt_p[key(d)] == 1}
     for d in today:
-        p = pmap.get((d["slot"], d.get("bank", "")))
-        if p and valid_sn(p["sn"]) and valid_sn(d["sn"]) and p["sn"] != d["sn"]:
+        if cnt_t[key(d)] != 1:
+            continue
+        p = pmap.get(key(d))
+        if p and valid_sn(p["sn"]) and valid_sn(d["sn"]) and p["sn"] != d["sn"] \
+                and p["sn"] not in today_sns and d["sn"] not in prev_sns:
             out.append({"ip": ip, "slot": d["slot"] + (" / " + d["bank"] if d.get("bank") else ""), "old_sn": p["sn"],
                         "new_sn": d["sn"], "date": day, "reason": "", "basis": "", "sn_match": "unknown",
                         "source": "dmidecode", "note": "detected between previous collection and %s" % day})
+    # most DIMMs changing SN at once is a chassis / node swap behind the same IP (10.80.16.64 on 2026-11-25:
+    # product G593-SD0 -> G593-SD2, all 32 SNs new), not DIMM replacements
+    if len(out) >= 4 and len(out) * 2 > len(today):
+        print("dimm swap check %s %s: %d/%d SNs changed, treated as node swap (not recorded)" % (ip, day, len(out), len(today)),
+              file=sys.stderr)
+        return []
     return out
 
 
@@ -596,8 +612,11 @@ def evaluate_node(ip, ctx, base):
     presence = []
     if dimm_rec:
         mx = max([_int(h["dimms"]) or 0 for h in hist] + [0])
-        prev_slots = {(d["slot"], d.get("bank", "")) for d in ctx["prev_dimms"].get(ip, [])}
-        now_slots = {(d["slot"], d.get("bank", "")) for d in dimm_rec}
+        prev_rec = ctx["prev_dimms"].get(ip, [])
+        # dimm.tsv gained the Bank Locator column on 2026-11-25; a day without it must not make every slot look gone
+        use_bank = all(d.get("bank") for d in prev_rec) and all(d.get("bank") for d in dimm_rec)
+        prev_slots = {(d["slot"], d.get("bank", "") if use_bank else "") for d in prev_rec}
+        now_slots = {(d["slot"], d.get("bank", "") if use_bank else "") for d in dimm_rec}
         gone = sorted(" / ".join(x for x in s if x) for s in prev_slots - now_slots)
         if len(dimm_rec) < mx or gone:
             hit("mem_s1_dimm_missing")

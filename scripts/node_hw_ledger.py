@@ -52,11 +52,14 @@ def sel_kind(event):
     return None
 
 
+_BENIGN = re.compile(r"Presence [Dd]etected")
+
+
 def parse_sel_row(sel_id, date_txt, time_txt, sensor, event, direction, day):
     """One ipmitool `sel elist` record -> dict or (None, reason) for memory-like records that cannot be used.
 
     Returns ({'sel_id','date','time','kind','bmc_date','time_valid','direction'}, None) or (None, reason).
-    reason: 'not_memory' (ignore), 'deasserted', 'unknown_event:<text>'. A record with an invalid BMC time (Pre-Init,
+    reason: 'not_memory' / 'benign' (ignore), 'deasserted', 'unknown_event:<text>'. A record with an invalid BMC time (Pre-Init,
     year < 2015, after the collection day + 1) is returned with time_valid='0', date='' and bmc_date=<raw date>; the
     caller fills date with the first-seen day (plan v1.2 MEM-O4)."""
     sensor, event, direction = sensor.strip(), event.strip(), (direction or "").strip()
@@ -65,6 +68,8 @@ def parse_sel_row(sel_id, date_txt, time_txt, sensor, event, direction, day):
         return None, "not_memory"
     kind = sel_kind(event)
     if kind is None:
+        if _BENIGN.fullmatch(event):
+            return None, "benign"   # DIMM presence status records (boot inventory), not an error
         return None, "unknown_event:" + event[:60]
     if direction == "Deasserted":
         return None, "deasserted"

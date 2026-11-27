@@ -97,6 +97,8 @@ class MemoryV12(unittest.TestCase):
         self.assertEqual((r, why), (None, "deasserted"))
         _, why = L.parse_sel_row("5", "11/26/2026", "1:00:00", "Temperature #0x1", "Upper critical", "Asserted", "2026-11-27")
         self.assertEqual(why, "not_memory")
+        _, why = L.parse_sel_row("6", "Pre-Init", "0000028844", "Memory CPU1_DIMM_A1", "Presence Detected", "Asserted", "2026-11-27")
+        self.assertEqual(why, "benign")
 
     def test_channel_of(self):
         self.assertEqual(R.channel_of({"slot": "DIMM 0", "bank": "P1 CHANNEL C"}), ("1", "C"))
@@ -110,6 +112,28 @@ class MemoryV12(unittest.TestCase):
         self.assertEqual(R.platform_of(m, "H3C RS33M2C9SA", "")["ce_source"], "sel_inband")
         self.assertEqual(R.platform_of(m, "OEM BC16MBSBA", "")["ce_source"], "none")
         self.assertIsNone(R.platform_of(m, "Unknown Board X", ""))
+
+    def test_bank_column_added_is_not_dimm_missing(self):
+        # 2026-11-25: dimm.tsv gained the Bank Locator column; the day before had none. Same slots -> no MEM-S1.
+        old = [[XF, "DIMM000", "64 GB", "Samsung", "S1", "M3", "4800 MT/s"], [XF, "DIMM120", "64 GB", "Samsung", "S2", "M3", "4800 MT/s"]]
+        new = [r + ["NODE 1", "4800 MT/s", "2"] for r in old]
+        # GOOXI: 'DIMM 0' / 'DIMM 1' repeat per channel; without the bank they must not be read as SN swaps,
+        # and a listing in a different order is not a swap either
+        goo_old = [r[:7] for r in goo_dimms()]
+        self.run_report(write_day(self.root, "2026-11-24", [], [], old + goo_old[::-1]))
+        rep = self.run_report(write_day(self.root, "2026-11-25", [], [], new + goo_dimms()))
+        x = {m["ip"]: m for m in rep["memory"]}[XF]
+        self.assertNotIn("mem_s1_dimm_missing", x.get("hits", []))
+        self.assertNotIn("mem_s1_dimm_missing", {m["ip"]: m for m in rep["memory"]}[GOO].get("hits", []))
+        self.assertEqual(L._read("dimm_replacements.tsv", L.REPL_COLS), [])
+
+    def test_node_swap_is_not_dimm_replacement(self):
+        same = lambda d: {"slot": d[1], "bank": d[7], "sn": d[4]}  # noqa: E731
+        prev = [same(d) for d in goo_dimms()]
+        whole = [dict(d, sn="N" + d["sn"]) for d in prev]
+        self.assertEqual(R.dmidecode_swaps(GOO, whole, prev, "2026-11-25", lambda s: bool(s)), [])
+        one = [dict(d, sn="NEW") if i == 3 else d for i, d in enumerate(prev)]
+        self.assertEqual(len(R.dmidecode_swaps(GOO, one, prev, "2026-11-25", lambda s: bool(s))), 1)
 
     def test_two_days(self):
         # day 1: GOOXI storm on one DIMM (P0 CHANNEL B DIMM 0) + 30 Pre-Init CE; H3C UE; XFUSION nothing in SEL

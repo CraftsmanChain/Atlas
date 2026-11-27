@@ -447,7 +447,7 @@ def main():
                 atlas_sel[ip]["deasserted"] += 1
         rec, why = ledger.parse_sel_row(sel_id, r[2], r[3], r[4], r[5], r[6], day)
         if rec is None:
-            if why != "not_memory":
+            if why not in ("not_memory", "benign"):
                 key = why.split(":")[0]
                 unparsed[ip][key] += 1
                 if key != "deasserted" and len(unparsed_samples) < 200:

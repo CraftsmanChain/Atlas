@@ -89,7 +89,7 @@ function followText(code: string, tx: Tx): string {
   const map: Record<string, [string, string]> = {
     collect_failed: ['采集失败', 'Collection failed'], collect_partial: ['部分采集', 'Partial collection'], device_access_hang: ['设备访问卡住（lsblk/lspci/storcli）', 'Device access hang'],
     sel_full: ['SEL 已满', 'SEL full'], sel_unreadable: ['SEL 无法读取', 'SEL unreadable'], smartmontools_missing: ['未安装 smartctl', 'smartctl missing'],
-    smartmontools_pkg_broken: ['smartmontools 安装不完整', 'smartmontools half-installed'], smartd_active: ['节点自带 smartd 在运行', 'smartd already running'],
+    smartmontools_pkg_broken: ['smartmontools 安装不完整', 'smartmontools half-installed'],
     sel_incomplete: ['SEL 读取不完整', 'SEL listing incomplete'],
   };
   const v = map[code];
@@ -269,7 +269,8 @@ function Overview({ fleet, tx, kind, drill, setDrill }: { fleet: Fleet; tx: Tx; 
   return <section className="hf-overview">
     <div className="hf-kpis">
       {([
-        [tx('节点', 'Nodes'), fleet.summary.memory.nodes, undefined, null],
+        [tx('节点数', 'Nodes'), fleet.summary.memory.nodes, undefined, null],
+        [tx('内存条数', 'DIMMs'), fleet.summary.memory.dimms, undefined, null],
         [tx('严重', 'Critical'), m.critical, 'critical', (x: Memory) => x.level === 'critical'],
         [tx('警告', 'Warning'), m.warning, 'warning', (x: Memory) => x.level === 'warning'],
         [tx('关注', 'Attention'), m.attention, 'attention', (x: Memory) => x.level === 'attention'],
@@ -277,7 +278,6 @@ function Overview({ fleet, tx, kind, drill, setDrill }: { fleet: Fleet; tx: Tx; 
         [tx('坏页隔离节点', 'Pages offlined'), corrupted, 'critical', (x: Memory) => (x.hw_corrupted_kb || 0) > 0],
         [tx('30 天 CE 节点', 'CE nodes (30d)'), ceNodes, undefined, (x: Memory) => (x.ce_30d || 0) > 0],
       ] as [string, number, string | undefined, ((x: Memory) => boolean) | null][]).map(([label, n, tone, test]) => <Kpi key={label} label={label} value={n} tone={n ? tone : undefined} active={on(label)} onClick={test ? () => pick({ label, mem: test }) : undefined} />)}
-      <Kpi label={tx('内存条', 'DIMMs')} value={fleet.summary.memory.dimms} />
       {ms.quality && <Kpi label={tx('条级警告', 'DIMM warnings')} value={ms.quality.dimm_warnings} tone={ms.quality.dimm_warnings ? 'warning' : undefined} active={on(tx('条级警告', 'DIMM warnings'))} onClick={() => pick({ label: tx('条级警告', 'DIMM warnings'), mem: x => (x.dimm_warnings || 0) > 0 })} />}
     </div>
     {ms.observability && <div className="hf-chart hf-span"><h3>{tx('可观测性', 'Observability')}<small>{tx(`没看见 ≠ 正常。CE 可见平台 ${ms.ce_visible_nodes ?? 0} 台（${Math.round((ms.ce_visible_ratio || 0) * 100)}%）、${ms.ce_visible_dimms ?? 0} 根条；其余平台只能看到不可纠正错误、禁用和坏页${ms.platform_matrix ? ` · 矩阵 ${ms.platform_matrix}` : ''}`, `Not seen ≠ healthy. CE-visible platforms: ${ms.ce_visible_nodes ?? 0} nodes (${Math.round((ms.ce_visible_ratio || 0) * 100)}%); other platforms show only UE, disabled DIMMs and bad pages`)}</small></h3>
@@ -483,19 +483,21 @@ function Coverage({ fleet, tx, filter: status, setFilter }: { fleet: Fleet; tx: 
   const [page, setPage] = useState(0);
   const setStatus = (v: string) => { setFilter(v); setPage(0); };
   const size = 50;
-  const rows = fleet.nodes.filter(n => status === 'failed' ? !(n.status === 'ok' || n.status.startsWith('partial')) : status === 'issues' ? n.followup.length > 0 : status.startsWith('follow:') ? n.followup.includes(status.slice(7)) : n.status === status);
+  const shown = (f: string[]) => f.filter(k => k !== 'smartd_active');
+  const followup = Object.entries(fleet.coverage.followup).filter(([k]) => k !== 'smartd_active');
+  const rows = fleet.nodes.filter(n => status === 'failed' ? !(n.status === 'ok' || n.status.startsWith('partial')) : status === 'issues' ? shown(n.followup).length > 0 : status.startsWith('follow:') ? n.followup.includes(status.slice(7)) : n.status === status);
   const filterLabel = status === 'failed' ? tx('未采集节点', 'Uncollected nodes') : status === 'issues' ? tx('有待处理项的节点', 'Nodes with follow-ups') : status === 'excluded' ? tx('已移出范围', 'Out of scope') : status.startsWith('follow:') ? followText(status.slice(7), tx) : statusText(status, tx);
   const vmKnown = fleet.nodes.some(n => n.node_exporter !== undefined);
   const excluded = fleet.excluded_nodes || [];
   return <section className="hf-panel">
-    <div className="hf-follow">{Object.entries(fleet.coverage.followup).sort((a, b) => b[1] - a[1]).map(([k, n]) => <button type="button" key={k} className={status === `follow:${k}` ? 'active' : ''} onClick={() => setStatus(status === `follow:${k}` ? 'issues' : `follow:${k}`)} title={tx('查看这些节点', 'Show these nodes')}><b>{n}</b><span>{followText(k, tx)}</span></button>)}</div>
-    <div className="hf-toolbar"><select value={status} onChange={e => setStatus(e.target.value)} aria-label={tx('节点筛选', 'Node filter')}><option value="failed">{tx('未采集节点', 'Uncollected nodes')}</option><option value="issues">{tx('有待处理项的节点', 'Nodes with follow-ups')}</option>{Object.entries(fleet.coverage.followup).map(([k, n]) => <option key={k} value={`follow:${k}`}>{tx('待处理：', 'Follow-up: ')}{followText(k, tx)} ({n})</option>)}{Object.keys(fleet.coverage.by_status).map(s => <option key={s} value={s}>{statusText(s, tx)} ({fleet.coverage.by_status[s]})</option>)}{excluded.length > 0 && <option value="excluded">{tx(`已移出范围 (${excluded.length})`, `Out of scope (${excluded.length})`)}</option>}</select><span>{tx(`${status === 'excluded' ? excluded.length : rows.length} 个节点`, `${status === 'excluded' ? excluded.length : rows.length} nodes`)}</span><IpListButton ips={status === 'excluded' ? excluded.map(n => n.ip) : rows.map(n => n.ip)} title={filterLabel} tx={tx} /></div>
+    <div className="hf-follow">{followup.sort((a, b) => b[1] - a[1]).map(([k, n]) => <button type="button" key={k} className={status === `follow:${k}` ? 'active' : ''} onClick={() => setStatus(status === `follow:${k}` ? 'issues' : `follow:${k}`)} title={tx('查看这些节点', 'Show these nodes')}><b>{n}</b><span>{followText(k, tx)}</span></button>)}</div>
+    <div className="hf-toolbar"><select value={status} onChange={e => setStatus(e.target.value)} aria-label={tx('节点筛选', 'Node filter')}><option value="failed">{tx('未采集节点', 'Uncollected nodes')}</option><option value="issues">{tx('有待处理项的节点', 'Nodes with follow-ups')}</option>{followup.map(([k, n]) => <option key={k} value={`follow:${k}`}>{tx('待处理：', 'Follow-up: ')}{followText(k, tx)} ({n})</option>)}{Object.keys(fleet.coverage.by_status).map(s => <option key={s} value={s}>{statusText(s, tx)} ({fleet.coverage.by_status[s]})</option>)}{excluded.length > 0 && <option value="excluded">{tx(`已移出范围 (${excluded.length})`, `Out of scope (${excluded.length})`)}</option>}</select><span>{tx(`${status === 'excluded' ? excluded.length : rows.length} 个节点`, `${status === 'excluded' ? excluded.length : rows.length} nodes`)}</span><IpListButton ips={status === 'excluded' ? excluded.map(n => n.ip) : rows.map(n => n.ip)} title={filterLabel} tx={tx} /></div>
     {status === 'excluded' ? <><div className="hf-scroll"><table className="hf-table"><thead><tr><th>{tx('节点', 'Node')}</th><th>{tx('类型', 'Kind')}</th><th>{tx('移出原因', 'Reason')}</th></tr></thead>
       <tbody>{excluded.slice(page * size, (page + 1) * size).map(n => <tr key={n.ip}><td><b>{n.ip}</b><small>{n.host}</small></td><td>{n.kind === 'gpu_node' ? 'GPU' : 'CPU'}</td><td>{n.reason}</td></tr>)}</tbody></table></div>
       <Pager total={excluded.length} page={page} size={size} setPage={setPage} /></>
     : rows.length === 0 ? <div className="hf-empty"><ServerCrash size={20} />{tx('没有节点', 'No nodes')}</div> : <>
     <div className="hf-scroll"><table className="hf-table"><thead><tr><th>{tx('节点', 'Node')}</th><th>{tx('类型', 'Kind')}</th><th>{tx('采集状态', 'Collection')}</th>{vmKnown && <th>{tx('VM 监控', 'In VM')}</th>}<th>{tx('待处理 / 缺项', 'Follow-ups / gaps')}</th></tr></thead>
-      <tbody>{rows.slice(page * size, (page + 1) * size).map(n => <tr key={n.ip}><td><b>{n.ip}</b><small>{n.host}</small></td><td>{n.kind === 'gpu_node' ? 'GPU' : 'CPU'}</td><td><span className={`hf-st hf-st-${n.status}`}>{statusText(n.status, tx)}</span></td>{vmKnown && <td>{n.node_exporter === true ? tx('在线', 'Up') : n.node_exporter === false ? tx('在册但 down', 'Down') : tx('仅 IPMI', 'IPMI only')}</td>}<td>{n.followup.map(f => <span key={f} className="hf-rule">{followText(f, tx)}</span>)}{n.flags.length > 0 && <small><code>{n.flags.join(', ')}</code></small>}</td></tr>)}</tbody></table></div>
+      <tbody>{rows.slice(page * size, (page + 1) * size).map(n => <tr key={n.ip}><td><b>{n.ip}</b><small>{n.host}</small></td><td>{n.kind === 'gpu_node' ? 'GPU' : 'CPU'}</td><td><span className={`hf-st hf-st-${n.status}`}>{statusText(n.status, tx)}</span></td>{vmKnown && <td>{n.node_exporter === true ? tx('在线', 'Up') : n.node_exporter === false ? tx('在册但 down', 'Down') : tx('仅 IPMI', 'IPMI only')}</td>}<td>{shown(n.followup).map(f => <span key={f} className="hf-rule">{followText(f, tx)}</span>)}{n.flags.length > 0 && <small><code>{n.flags.join(', ')}</code></small>}</td></tr>)}</tbody></table></div>
     <Pager total={rows.length} page={page} size={size} setPage={setPage} /></>}
   </section>;
 }
