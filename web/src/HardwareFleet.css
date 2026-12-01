@@ -188,3 +188,62 @@ button.hf-kpi:hover { background:var(--surface-2); }
 .hf-dimm .hf-part-date { display:flex; gap:12px; flex-wrap:wrap; }
 .hf-dimm .hf-part-date span { color:var(--faint); }
 .hf-hits .hf-facts dt { white-space:nowrap; }
+
+/* 12-01: memory hits v3 — rules moved to row detail, 异常数据 column, compact DIMM cards, speed compare */
+.hf-memhits td:nth-child(2) small { margin-top:2px; }
+.hf-detail-btn { display:inline-flex; align-items:center; gap:2px; margin-top:6px; }
+.hf-memhits tr.hf-open td { background:var(--surface-2); border-bottom-color:transparent; }
+.hf-memhits .hf-facts { grid-template-columns:minmax(56px,auto) minmax(0,1fr); }
+.hf-memhits .hf-facts dd { overflow-wrap:anywhere; }
+.hf-fact-bad { color:var(--red) !important; font-weight:600; }
+.hf-fact-warn { color:var(--amber) !important; }
+.hf-fact-muted { color:var(--muted) !important; }
+.hf-memhits .hf-dimm .hf-part-spec { flex-wrap:wrap; gap:2px 12px; }
+.hf-memhits .hf-dimm .hf-part-spec>span { flex:none; }
+.hf-memhits .hf-dimm .hf-part-spec .hf-part-date { margin-left:auto; }
+.hf-speed { padding:6px 9px; border:1px solid var(--border); border-radius:6px; background:var(--surface); font-size:12px; }
+.hf-speed.warn { border-left:3px solid var(--amber); background:var(--amber-soft); }
+.hf-speed-head { display:flex; gap:10px; align-items:baseline; margin-bottom:4px; }
+.hf-speed-head b { font-weight:600; }.hf-speed-head span { color:var(--amber); }
+.hf-speed table { border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums; }
+.hf-speed th { text-align:left; font-weight:500; color:var(--muted); padding:2px 10px 2px 0; white-space:nowrap; }
+.hf-speed td { padding:2px 10px 2px 0; white-space:nowrap; }
+.hf-speed td small { display:inline; margin-left:6px; color:var(--faint); }
+.hf-speed td.bad { color:var(--red); font-weight:600; }
+.hf-speed td.muted-warn { color:var(--text); }
+.hf-speed .num { text-align:right; }
+.hf-speed p { margin:4px 0 0; color:var(--muted); }
+.hf-speed p.muted { color:var(--faint); }
+.hf-speed.compact th:last-child,.hf-speed.compact td:last-child { color:var(--muted); }
+.hf-detail-row>td { padding:0 10px 14px !important; background:var(--surface-2); }
+.hf-detail-row:hover>td { background:var(--surface-2) !important; }
+.hf-detail { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+.hf-detail>section { padding:10px 12px; border:1px solid var(--border); border-radius:6px; background:var(--surface); min-width:0; }
+.hf-detail>section.wide { grid-column:1 / -1; }
+.hf-detail h4 { margin:0 0 8px; font-size:12px; font-weight:600; color:var(--text); }
+.hf-detail p { margin:6px 0 0; font-size:12px; }
+.hf-detail .muted { color:var(--faint); }
+.hf-rulelist { list-style:none; margin:0; padding:0; display:grid; gap:5px; font-size:12px; }
+.hf-rulelist li { display:flex; gap:8px; align-items:center; }
+.hf-rulelist code { margin-left:auto; color:var(--faint); font-size:11px; }
+.hf-mini { width:100%; border-collapse:collapse; font-size:12px; font-variant-numeric:tabular-nums; }
+.hf-mini th { text-align:left; padding:4px 10px 4px 0; color:var(--muted); font-weight:500; white-space:nowrap; border-bottom:1px solid var(--border); }
+.hf-mini td { padding:4px 10px 4px 0; border-bottom:1px solid var(--border); white-space:nowrap; }
+.hf-mini td b { display:inline; font:600 12px ui-monospace,monospace; }
+.hf-mini code { color:var(--text); user-select:all; white-space:nowrap; }
+.hf-mini .num { text-align:right; }
+@media (max-width:1100px) { .hf-detail { grid-template-columns:1fr; } }
+.hf-memhits { table-layout:fixed; }
+.hf-memhits td { overflow:hidden; }
+.hf-memhits .hf-parts { grid-template-columns:minmax(0,1fr); }
+.hf-memhits .hf-speed { min-width:0; overflow-x:auto; }
+.hf-speed.compact th,.hf-speed.compact td { white-space:normal; }
+/* nested tables inside .hf-table must not inherit the sticky header / row padding */
+.hf-table .hf-mini th,.hf-table .hf-speed th { position:static; background:none; border-bottom:1px solid var(--border); padding:3px 10px 3px 0; font-size:12px; }
+.hf-table .hf-mini td,.hf-table .hf-speed td { padding:3px 10px 3px 0; vertical-align:baseline; }
+.hf-table .hf-speed td { border-bottom:0; }
+.hf-table tbody .hf-mini tr:hover td,.hf-table tbody .hf-speed tr:hover td { background:none; }
+.hf-table .hf-detail-row .hf-scroll { max-height:420px; border:0; }
+.hf-table .hf-detail dl.hf-facts dd small { display:inline; }
+.hf-speed table,.hf-mini { min-width:0; }
+.hf-detail .hf-scroll .hf-mini { min-width:980px; }

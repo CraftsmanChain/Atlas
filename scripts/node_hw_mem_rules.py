@@ -239,6 +239,14 @@ def detect_clears(day, today_si, prev_si, vm_events, resets, ref):
         ld0, ld1 = p.get("last_del", "").strip(), s.get("last_del", "").strip()
         dropped = e0 > 0 and 0 <= e1 < e0
         del_changed = ld1 and ld1 != ld0 and _bmc_dt(ld1) is not None
+        # 2026-12-01: a full SEL that overwrites its oldest record (GOOXI FW 1.14) moves Last Del Time without a
+        # clear (174.190 on 11-29: 1364 -> 1364). Not a clear: same entry count and still >= 95 % used.
+        try:
+            used1 = int(s.get("used_pct") or -1)
+        except ValueError:
+            used1 = -1
+        if del_changed and not dropped and e1 >= e0 > 0 and used1 >= 95:
+            del_changed = False
         if dropped or del_changed:
             t = _bmc_dt(ld1) if del_changed else None
             evs.append({"ip": ip, "time": (t or ref).strftime("%Y-%m-%d %H:%M:%S"), "source": "selinfo",
@@ -412,6 +420,18 @@ def ibmc_swaps(rf):
                             "date": (e.get("created") or "")[:10], "reason": "", "basis": "", "sn_match": "unknown",
                             "source": "ibmc", "note": e.get("message_id", "")})
     return out
+
+
+# ---------------------------------------------------------------- MEM-S4 platform speed norm
+def speed_norms(dimm_rec_by_ip, platform_name_of):
+    """(platform, rated speed) -> most common configured speed across the fleet, counted once per node.
+    platform_name_of(ip) -> platform name (matrix platform, else board text)."""
+    votes = defaultdict(Counter)
+    for ip, recs in dimm_rec_by_ip.items():
+        pf = platform_name_of(ip)
+        for r, c in {(d.get("speed", ""), d.get("cfg_speed", "")) for d in recs if d.get("cfg_speed")}:
+            votes[(pf, r)][c] += 1
+    return {k: v.most_common(1)[0][0] for k, v in votes.items() if v}
 
 
 # ---------------------------------------------------------------- per-node evaluation
@@ -627,13 +647,33 @@ def evaluate_node(ip, ctx, base):
         if mt and mts_hist and smallest and max(mts_hist) - mt >= smallest * 1024 * 1024 * 0.9:
             hit("mem_s3_capacity_drop")
             presence.append({"code": "mem_s3_capacity_drop", "max_14d_kb": max(mts_hist), "now_kb": mt})
+        # MEM-S4 (revised 2026-12-01). Running every DIMM below its rated speed is normal when the CPU / DIMMs-per-channel
+        # caps the bus (GOOXI 2DPC 3200 -> 2933, Lenovo Turin 6400 -> 6000, SPR 4800/5600 -> 4400): 309 of 314 hits on
+        # 12-01 were exactly that. Hit only on: mixed size / rated speed / part in one node, configured speed not uniform
+        # in the node, configured speed below the platform norm (most common configured speed of the same platform +
+        # rated speed across the fleet), or Lenovo "Unsupported Dimm Population Order".
         sizes = Counter(d["size"] for d in dimm_rec)
         rated = Counter(d.get("speed", "") for d in dimm_rec)
+        conf = Counter(d.get("cfg_speed", "") for d in dimm_rec if d.get("cfg_speed"))
+        parts = Counter((d.get("part") or "").strip() for d in dimm_rec if (d.get("part") or "").strip())
+        pairs = Counter((d.get("speed", ""), d.get("cfg_speed", "")) for d in dimm_rec)
+        pf_name = (ctx["platform_of"](base) or {}).get("platform") or base.get("board", "")
+        norms = ctx.get("speed_norm") or {}
+        below_norm = sorted({c for (r, c) in pairs if mts(c) and mts(norms.get((pf_name, r))) and mts(c) < mts(norms[(pf_name, r)])})
         slow = [d["slot"] for d in dimm_rec if mts(d.get("cfg_speed")) and mts(d.get("speed")) and mts(d["cfg_speed"]) < mts(d["speed"])]
         lenovo_order = rf and any("Unsupported Dimm Population" in (e.get("message") or "") for e in rf.get("events", []))
-        if len(sizes) > 1 or len(rated) > 1 or slow or lenovo_order:
+        # different vendor / part number alone is not mixing (common after a replacement, plan v1.2 7.2 4)
+        reasons = (["mixed_size"] if len(sizes) > 1 else []) + (["mixed_rated"] if len(rated) > 1 else []) \
+            + (["configured_uneven"] if len(conf) > 1 else []) \
+            + (["below_platform_norm"] if below_norm else []) + (["unsupported_population"] if lenovo_order else [])
+        m["speed_summary"] = {"pairs": [{"rated": r, "configured": c, "n": n} for (r, c), n in pairs.most_common()],
+                              "platform_norm": {r: norms.get((pf_name, r), "") for r in rated if norms.get((pf_name, r))},
+                              "below_rated_n": len(slow), "sizes": dict(sizes), "parts": dict(parts)}
+        if reasons:
             hit("mem_s4_config")
-            presence.append({"code": "mem_s4_config", "sizes": dict(sizes), "rated_speeds": dict(rated),
+            presence.append({"code": "mem_s4_config", "reasons": reasons, "sizes": dict(sizes), "rated_speeds": dict(rated),
+                             "configured_speeds": dict(conf), "parts": dict(parts), "pairs": m["speed_summary"]["pairs"],
+                             "platform_norm": m["speed_summary"]["platform_norm"],
                              "below_rated": slow[:8], "below_rated_n": len(slow), "unsupported_population": bool(lenovo_order)})
     swaps = [r for r in repl if r.get("date") and 0 <= age(r["date"]) <= 30]
     if swaps:
@@ -677,6 +717,10 @@ def evaluate_node(ip, ctx, base):
         if not row["sensor"]:
             row.pop("sensor")
         row["dmi_slot"] = x["dmi_slot"]
+        cur = by_sn.get(x["sn"]) if x["sn"] else None   # today's dmidecode: configured speed, rank (UI detail)
+        if cur:
+            row["cfg_speed"] = cur.get("cfg_speed", "")
+            row["rank"] = cur.get("rank", "")
         row["mapped"] = bool(x["sn"])
         row["via"] = ",".join(sorted(x["via"]))
         row["sources"] = ",".join(sorted(x["sources"]))

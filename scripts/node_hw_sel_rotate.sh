@@ -68,16 +68,18 @@ head -n "$MAX" "$WORK/candidates.tsv" > "$WORK/batch.tsv"
 [ "$EXECUTE" = 1 ] || { log "dry run; would rotate:"; cat "$WORK/batch.tsv" | tee -a "$LOG" >&2; exit 0; }
 
 # ---- 2. part1 archive: full SEL text + raw data of all memory records (no tail limits) ----
-while IFS=$'\t' read -r ip ent used full; do
+# 2026-12-01: the loop reads its list on fd 3 and ssh gets /dev/null. Before, ssh read the rest of batch.tsv from
+# stdin, so only the first candidate of each day was ever archived (11-28..12-01: 1 of 9..12).
+while IFS=$'\t' read -r ip ent used full <&3; do
   d="$ARCH/$ip"; mkdir -p "$d"; f="$d/$TS.part1.txt"
-  timeout 600 "${SSH[@]}" "root@$ip" 'export LC_ALL=C; echo "##SELINFO"; timeout 30 ipmitool sel info 2>&1;
+  timeout 600 "${SSH[@]}" -n "root@$ip" 'export LC_ALL=C; echo "##SELINFO"; timeout 30 ipmitool sel info 2>&1;
     echo "##SEL"; timeout 240 ipmitool sel elist 2>&1;
     echo "##SELRAW"; timeout 300 ipmitool -v sel elist 2>/dev/null | awk -F" *: " "/^SEL Record ID/{id=\$2; st=sn=\"\"} /^ Sensor Type/{st=\$2} /^ Sensor Number/{sn=\$2} /^ Event Data/{if(st ~ /^Memory/) print id\"\t\"sn\"\t\"\$2}";
-    echo "##END"' > "$f" 2>&1 || true
+    echo "##END"' > "$f" 2>&1 < /dev/null || true
   # 2026-11-27: GOOXI BMC with a full SEL lists nothing (Get SEL Entry 0x0000 -> 0xCB) although every record is
   # readable by id. Fall back to the id walk (node_hw_sel_walk.sh); accepted only if it read >= 95% of Entries.
   if grep -q '^##END$' "$f" && [ "$(sec "$f" SEL | grep -c '|')" -eq 0 ] && [ "${ent:-0}" -gt 0 ]; then
-    wd="$d/$TS.walk"; read -r _ went wn _ < <(bash "$SCRIPTS/node_hw_sel_walk.sh" "$ip" "$wd" 2>/dev/null || echo "x 0 0 0")
+    wd="$d/$TS.walk"; read -r _ went wn _ < <(bash "$SCRIPTS/node_hw_sel_walk.sh" "$ip" "$wd" 2>/dev/null < /dev/null || echo "x 0 0 0")
     if [ "${wn:-0}" -gt 0 ] && [ $((wn * 100)) -ge $((${went:-0} * 95)) ]; then
       { echo "##SELINFO"; sec "$f" SELINFO; echo "#walk read=$wn entries=$went archive=$wd/$ip.walk.txt.gz sha256=$(cat "$wd/$ip.walk.txt.gz.sha256")"
         echo "##SEL"; LC_ALL=C awk -F'\t' '{printf "%4s | %s | %s | %s | %s | %s\n", $2, $3, $4, $5, $6, $7}' "$wd/$ip.sel.tsv"
@@ -93,7 +95,7 @@ while IFS=$'\t' read -r ip ent used full; do
   else
     log "$ip part1 FAILED (incomplete archive) -> not cleared"; mv "$f" "$f.failed"
   fi
-done < "$WORK/batch.tsv"
+done 3< "$WORK/batch.tsv"
 [ -s "$WORK/archived.tsv" ] || { log "nothing archived"; exit 0; }
 
 # merge an archive's SEL / SELRAW into today's sel.tsv / selraw.tsv (replacing that node's rows), then the fleet
@@ -145,7 +147,7 @@ while IFS=$'\t' read -r ip ent used full f; do
 done < "$WORK/archived.tsv"
 
 # ---- 4. final listing + clear in one session; part2 = memory records newer than part1 (raw via sel get) ----
-while IFS=$'\t' read -r ip ent used full f nm; do
+while IFS=$'\t' read -r ip ent used full f nm <&3; do
   maxid=$(sec "$f" SEL | LC_ALL=C awk -F'|' "$HEXFN"' {x=$1; gsub(/ /,"",x); v=hex(x); if(v>m)m=v} END{print m+0}')
   f2="${f%.part1.txt}.part2.txt"
   timeout 300 "${SSH[@]}" "root@$ip" "bash -s -- $maxid" > "$f2" 2>&1 <<REMOTE || true
@@ -166,7 +168,8 @@ echo '##SELRAW'
 awk -F'|' -v m=\$M "\$HEXFN"' {x=\$1; gsub(/ /,"",x); if(hex(x)>m && \$4 ~ /Memory/) print x}' /tmp/.atlas_rot | head -500 | while read id; do
   ipmitool sel get 0x\$id 2>/dev/null | awk -F' *: ' -v id=\$id '/^ Sensor Number/{sn=\$2} /^ Event Data/{ed=\$2} END{if(ed!="") print id"\t"sn"\t"ed}'
 done
-echo '##CLEAR'; timeout 60 ipmitool sel clear 2>&1; sleep 3
+# a CE storm can cancel the SEL reservation between reserve and clear ("Reservation cancelled or invalid"): retry
+echo '##CLEAR'; for t in 1 2 3; do o=\$(timeout 60 ipmitool sel clear 2>&1); echo "\$o"; echo "\$o" | grep -qi 'reservation' || break; sleep 1; done; sleep 3
 echo '##SELINFO'; timeout 30 ipmitool sel info 2>&1; rm -f /tmp/.atlas_rot; echo '##END'
 REMOTE
   post=$(sec "$f2" SELINFO | sed -nE 's/^Entries +: *([0-9]+).*/\1/p' | head -1)
@@ -179,13 +182,13 @@ REMOTE
   else
     log "$ip clear NOT confirmed (see $f2)"
   fi
-done < "$WORK/verified.tsv"
+done 3< "$WORK/verified.tsv"
 
 # ---- 5. import part2 (archive part1 + part2 union), mark verified ----
 if [ -s "$WORK/cleared.tsv" ]; then
   while IFS=$'\t' read -r ip f2; do merge "$ip" "$f2"; done < "$WORK/cleared.tsv"
   report || log "fleet report failed after part2 merge (archives kept; re-run report)"
-  while IFS=$'\t' read -r ip f2; do
+  while IFS=$'\t' read -r ip f2 <&3; do
     read -r nm miss < <(verify "$ip" "$f2")
     st=$([ "$miss" = 0 ] && echo ok || echo "missing_$miss")
     python3 - "$LEDGER/sel_reset_events.tsv" "$ip" "$TS" "$st" <<'PY'
@@ -200,6 +203,6 @@ open(p, "w").write("\n".join(rows) + "\n")
 PY
     gzip -f "$ARCH/$ip/$TS".part*.txt
     log "$ip part2 import: $st"
-  done < "$WORK/cleared.tsv"
+  done 3< "$WORK/cleared.tsv"
 fi
 log "done: cleared $( [ -s "$WORK/cleared.tsv" ] && wc -l < "$WORK/cleared.tsv" || echo 0 ) of $(wc -l < "$WORK/batch.tsv")"

@@ -529,6 +529,8 @@ def main():
     ctx = {"day": day, "ref": ref, "ledger_by_ip": ledger_by_ip, "repl_by_ip": repl_by_ip, "clears_by_ip": clears_by_ip,
            "redfish": rf, "bmc_sensors": sensors, "history": R.read_history(day_dir), "prev_dimms": prev_dimm,
            "platform_of": lambda b: R.platform_of(matrix, b.get("board", ""), b.get("product", ""))}
+    # MEM-S4: configured speed is judged against the platform norm, not against the DIMM's rated speed (2026-12-01)
+    ctx["speed_norm"] = R.speed_norms(dimm_rec, lambda ip: (R.platform_of(matrix, board.get(ip, ""), "") or {}).get("platform") or board.get(ip, ""))
     memory, state_rows = [], []
     for ip, st in sorted(status.items()):
         if st["status"] not in ("ok",) and not st["status"].startswith("partial"):
