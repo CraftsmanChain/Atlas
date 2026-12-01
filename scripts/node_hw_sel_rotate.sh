@@ -150,7 +150,9 @@ done < "$WORK/archived.tsv"
 while IFS=$'\t' read -r ip ent used full f nm <&3; do
   maxid=$(sec "$f" SEL | LC_ALL=C awk -F'|' "$HEXFN"' {x=$1; gsub(/ /,"",x); v=hex(x); if(v>m)m=v} END{print m+0}')
   f2="${f%.part1.txt}.part2.txt"
-  timeout 300 "${SSH[@]}" "root@$ip" "bash -s -- $maxid" > "$f2" 2>&1 <<REMOTE || true
+  # 2026-12-01: 300 s was too short on CE-storm GOOXI nodes (221: one `sel get` per record took ~5 s while the BMC
+  # logs ~300 CE/h; the session was killed before the clear). Raw data is now fetched in batches; budget 900 s.
+  timeout 900 "${SSH[@]}" "root@$ip" "bash -s -- $maxid" > "$f2" 2>&1 <<REMOTE || true
 export LC_ALL=C; M=\$1
 HEXFN='$HEXFN'
 timeout 240 ipmitool sel elist > /tmp/.atlas_rot 2>/tmp/.atlas_rot.err || true
@@ -165,9 +167,9 @@ if ! grep -q '|' /tmp/.atlas_rot; then
 fi
 echo '##SEL'; awk -F'|' -v m=\$M "\$HEXFN"' {x=\$1; gsub(/ /,"",x); if(hex(x)>m) print}' /tmp/.atlas_rot
 echo '##SELRAW'
-awk -F'|' -v m=\$M "\$HEXFN"' {x=\$1; gsub(/ /,"",x); if(hex(x)>m && \$4 ~ /Memory/) print x}' /tmp/.atlas_rot | head -500 | while read id; do
-  ipmitool sel get 0x\$id 2>/dev/null | awk -F' *: ' -v id=\$id '/^ Sensor Number/{sn=\$2} /^ Event Data/{ed=\$2} END{if(ed!="") print id"\t"sn"\t"ed}'
-done
+awk -F'|' -v m=\$M "\$HEXFN"' {x=\$1; gsub(/ /,"",x); if(hex(x)>m && \$4 ~ /Memory/) print "0x"x}' /tmp/.atlas_rot | head -2000 \
+  | xargs -r -n 100 ipmitool sel get 2>/dev/null | awk -F' *: ' 'function fl(){ if(id!="" && ed!="") print id"\t"sn"\t"ed; id=sn=ed=""}
+    /^SEL Record ID/{fl(); id=tolower(\$2); sub(/^0+/,"",id); if(id=="") id="0"} /^ Sensor Number/{sn=\$2} /^ Event Data/{ed=\$2} END{fl()}'
 # a CE storm can cancel the SEL reservation between reserve and clear ("Reservation cancelled or invalid"): retry
 echo '##CLEAR'; for t in 1 2 3; do o=\$(timeout 60 ipmitool sel clear 2>&1); echo "\$o"; echo "\$o" | grep -qi 'reservation' || break; sleep 1; done; sleep 3
 echo '##SELINFO'; timeout 30 ipmitool sel info 2>&1; rm -f /tmp/.atlas_rot; echo '##END'
