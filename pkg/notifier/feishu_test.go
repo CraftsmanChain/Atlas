@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -98,7 +99,7 @@ func TestSendBotCardRejectsWebhookError(t *testing.T) {
 	}))
 	defer server.Close()
 
-	if err := SendBotCard(config.FeishuBotConfig{Enabled: true, WebhookURL: server.URL}, "t", "blue", "c"); err == nil {
+	if err := sendBotCard(config.FeishuBotConfig{Enabled: true, WebhookURL: server.URL}, "t", "blue", "c", func(time.Duration) {}); err == nil {
 		t.Fatal("a non-zero webhook code must surface as an error")
 	}
 }
@@ -127,3 +128,50 @@ func TestSendCardFansOutToEnabledBots(t *testing.T) {
 	}
 }
 
+func TestBotRetries(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replies []string
+		ok      bool
+	}{
+		{"rate limit then success", []string{`{"code":11232}`, `{"code":0}`}, true},
+		{"stop after three retries", []string{"503", "429", `{"code":11232}`, `{"code":11232}`}, false},
+		{"malformed acknowledgement", []string{"bad", "{}", `{"StatusCode":0}`}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempt := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if attempt >= len(tc.replies) {
+					t.Error("unexpected extra attempt")
+					w.WriteHeader(400)
+					return
+				}
+				resp := tc.replies[attempt]
+				attempt++
+				switch resp {
+				case "503":
+					w.WriteHeader(503)
+				case "429":
+					w.WriteHeader(429)
+				default:
+					_, _ = w.Write([]byte(resp))
+				}
+			}))
+			defer server.Close()
+			var delays []time.Duration
+			err := sendBotCard(config.FeishuBotConfig{Enabled: true, WebhookURL: server.URL}, "t", "blue", "c", func(d time.Duration) { delays = append(delays, d) })
+			want := []time.Duration{time.Minute, 3 * time.Minute, 5 * time.Minute}
+			if (err == nil) != tc.ok || attempt != len(tc.replies) || !slices.Equal(delays, want[:len(tc.replies)-1]) {
+				t.Fatalf("attempts=%d waits=%v err=%v", attempt, delays, err)
+			}
+		})
+	}
+}
+func TestBotTransportFailureHidesWebhook(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	server.Close()
+	err := sendBotCard(config.FeishuBotConfig{Enabled: true, WebhookURL: server.URL + "/hook/private-test-token"}, "", "", "", func(time.Duration) {})
+	if err == nil || strings.Contains(err.Error(), "private-test-token") || strings.Contains(err.Error(), "/hook/") {
+		t.Fatal("unexpected transport error")
+	}
+}

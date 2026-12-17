@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Push the current committed source to independent destinations, without deployment."""
+import argparse
 import concurrent.futures
 import os
 import re
@@ -57,7 +58,34 @@ def push(label, target, branch, commit, timeout):
         return label, 127, type(error).__name__
 
 
+STABLE_BRANCH = 'codex/gitlab-v0'
+
+
+def gitlab_snapshot(commit, target):
+    """Keep the private history on GitLab while mirroring exactly the stable tree."""
+    # Never import the GitLab parent into a public ref. A stale tracking ref
+    # simply fails the normal non-fast-forward check.
+    ref = 'refs/remotes/' + target + '/main'
+    if target not in git('remote').splitlines() or not git('for-each-ref', '--format=%(refname)', ref):
+        return commit
+    tip = git('rev-parse', ref)
+    if subprocess.call(['git', 'merge-base', '--is-ancestor', tip, commit]) == 0:
+        return commit
+    parents = git('show', '-s', '--format=%P', tip).split()
+    if (len(parents) != 2 or git('rev-parse', tip + '^{tree}') != git('rev-parse', parents[1] + '^{tree}')
+            or subprocess.call(['git', 'merge-base', '--is-ancestor', parents[1], commit])):
+        raise ValueError('GitLab main has independent changes. Reconcile before publishing.')
+    if parents[1] == commit:
+        return tip
+    return git('commit-tree', git('rev-parse', commit + '^{tree}'), '-p', tip, '-p', commit,
+               '-m', 'Mirror stable Atlas source ' + commit)
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--gitlab', action='store_true',
+                        help='Also publish the v0 maintenance branch to GitLab main.')
+    args = parser.parse_args()
     try:
         os.chdir(git('rev-parse', '--show-toplevel'))
         if git('status', '--porcelain'):
@@ -68,28 +96,60 @@ def main():
             raise ValueError('EXPECTED_COMMIT must be a 7-40 character lowercase commit SHA.')
         if expected and not commit.startswith(expected):
             raise ValueError('Source commit mismatch; no push performed.')
-        branch = os.environ.get('BRANCH') or git('symbolic-ref', '--quiet', '--short', 'HEAD')
+        source = git('symbolic-ref', '--quiet', '--short', 'HEAD')
+        version = git('show', commit + ':VERSION')
+        if not re.fullmatch(r'v[01]\.\d+\.\d+', version):
+            raise ValueError('Expected v0.x.x or v1.x.x in VERSION.')
+        stable = version.startswith('v0.')
+        if stable and source == 'main':
+            raise ValueError('Publish from the GitHub v0 maintenance branch, not GitLab main.')
+        release = source == 'main' or source == STABLE_BRANCH
+        branch = os.environ.get('BRANCH') or (STABLE_BRANCH if stable and release else source)
+        if branch in ('main', STABLE_BRANCH) and (
+                not release or stable != (branch == STABLE_BRANCH) or
+                (not stable and source != 'main')):
+            raise ValueError('Source and destination release lines do not match.')
+        if args.gitlab and not (stable and release and branch == STABLE_BRANCH):
+            raise ValueError('--gitlab requires the v0 maintenance branch.')
         if subprocess.call(['git', 'check-ref-format', 'refs/heads/' + branch],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL):
             raise ValueError('BRANCH must be a valid destination branch.')
+        if stable and git('ls-tree', '--name-only', commit, 'internal/prediction', 'internal/gpurisk'):
+            raise ValueError('Stable releases cannot include prediction packages.')
         timeout = float(os.environ.get('GIT_PUSH_TIMEOUT_SECONDS', '60'))
         if not 0 < timeout <= 3600:
             raise ValueError('GIT_PUSH_TIMEOUT_SECONDS must be between 0 and 3600.')
-        targets = [('GitHub', os.environ.get('GITHUB_PUSH_TARGET') or
-                    os.environ.get('EXTRA_GIT_REMOTE') or 'git@github.com:CraftsmanChain/Atlas.git'),
-                   ('GitLab', os.environ.get('GITLAB_PUSH_TARGET') or
-                    os.environ.get('GIT_REMOTE') or 'http://10.255.151.17:9091/sre/atlas.git')]
-        print('Pushing committed source ' + commit + ' to branch ' + branch, flush=True)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [pool.submit(push, label, target, branch, commit, timeout) for label, target in targets]
-            results = []
+        github = os.environ.get('GITHUB_PUSH_TARGET') or 'git@github.com:CraftsmanChain/Atlas.git'
+        targets = [('GitHub', github, branch)]
+        if args.gitlab:
+            gitlab = os.environ.get('GITLAB_PUSH_TARGET') or 'origin'
+            targets.append(('GitLab', gitlab, 'main'))
+        commits = {'GitHub': commit}
+        for label, target, _ in targets:
+            urls = git('remote', 'get-url', '--push', '--all', target).splitlines() if target in git('remote').splitlines() else [target]
+            if len(urls) != 1:
+                raise ValueError('Multiple push URLs for ' + label)
+            url = urls[0]
+            if label == 'GitHub':
+                if not (re.match(r'^(git@github\.com:|https://github\.com/|ssh://git@github\.com/)', url)
+                        or os.path.isabs(url)):
+                    raise ValueError('Expected a GitHub remote or local repository.')
+            else:
+                if 'github.com' in url or target == github:
+                    raise ValueError('Expected a separate GitLab destination.')
+                commits[label] = gitlab_snapshot(commit, target)
+        print('Pushing ' + commit + ' to ' + ', '.join(
+            label + '/' + destination for label, _, destination in targets), flush=True)
+        failed = False
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            futures = [pool.submit(push, label, target, dest, commits[label], timeout)
+                       for label, target, dest in targets]
             for future in concurrent.futures.as_completed(futures):
                 label, code, output = future.result()
-                results.append((label, code, output))
-                print('\n[' + label + '] ' + ('SUCCESS' if code == 0 else 'FAILED') + ' exit=' + str(code), flush=True)
+                print('[' + label + '] ' + ('SUCCESS' if code == 0 else 'FAILED') + ' exit=' + str(code))
                 print(output.rstrip(), flush=True)
-        print('Push summary: ' + ', '.join(label + '=' + str(code) for label, code, _ in results), flush=True)
-        return int(any(code != 0 for _, code, _ in results))
+                failed |= code != 0
+        return int(failed)
     except (ValueError, subprocess.CalledProcessError) as error:
         print(str(error) if isinstance(error, ValueError) else 'Git source preflight failed.', file=sys.stderr)
         return 1

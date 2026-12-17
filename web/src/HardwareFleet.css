@@ -178,7 +178,7 @@ button.hf-kpi:hover { background:var(--surface-2); }
 .hf-hits td { padding-top:10px; padding-bottom:10px; }
 .hf-hits td>b { font-size:13px; color:var(--text); }
 @media (max-width:900px) { .hf-overview-mem { grid-template-columns:1fr; } .hf-kpi-sep { display:none; } }
-.hf-dimm .hf-part-head { flex-wrap:nowrap; }
+.hf-memhits .hf-part-head { flex-wrap:wrap; }
 .hf-dimm .hf-part-head b { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
 .hf-dimm .hf-part-head .hf-part-count { flex:none; white-space:nowrap; }
 .hf-dimm .hf-part-date { color:var(--faint); font-size:12px; font-variant-numeric:tabular-nums; }

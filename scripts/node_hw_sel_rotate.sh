@@ -155,24 +155,27 @@ while IFS=$'\t' read -r ip ent used full f nm <&3; do
   timeout 900 "${SSH[@]}" "root@$ip" "bash -s -- $maxid" > "$f2" 2>&1 <<REMOTE || true
 export LC_ALL=C; M=\$1
 HEXFN='$HEXFN'
-timeout 240 ipmitool sel elist > /tmp/.atlas_rot 2>/tmp/.atlas_rot.err || true
-if ! grep -q '|' /tmp/.atlas_rot; then
+work=\$(mktemp -d) || exit 1
+trap 'rm -rf -- "\$work"' EXIT
+trap 'exit 1' HUP INT TERM
+timeout 240 ipmitool sel elist > "\$work/list" 2>"\$work/list.err" || true
+if ! grep -q '|' "\$work/list"; then
   # full GOOXI SEL lists nothing: read ids above part1 up to the last record by id (see node_hw_sel_walk.sh)
   set -- \$(ipmitool raw 0x0a 0x43 0x00 0x00 0xff 0xff 0x00 0xff 2>/dev/null); [ \$# -ge 4 ] || exit 3
-  L=\$((16#\$4\$3)); : > /tmp/.atlas_rot
+  L=\$((16#\$4\$3)); : > "\$work/list"
   if [ \$L -gt \$M ]; then ids=\$(seq \$((M + 1)) \$L | head -2000 | awk '{printf "0x%04x ", \$1}')
     ipmitool sel get \$ids 2>/dev/null | awk -F' *: ' 'function fl(){ if(id!=""){split(ts,t," "); s=st; if(sn!="" && sn!="00") s=st" #0x"sn; printf "%4s | %s | %s | %s | %s | %s\n", id, t[1], t[2], s, de, (dr ~ /Deassertion/ ? "Deasserted" : "Asserted")}; id=""}
-      /^SEL Record ID/{fl(); id=tolower(\$2); sub(/^0+/,"",id)} /^ *Timestamp/{ts=\$2} /^ *Sensor Type/{st=\$2} /^ *Sensor Number/{sn=tolower(\$2)} /^ *Event Direction/{dr=\$2} /^ *Description/{de=\$2} END{fl()}' > /tmp/.atlas_rot
+      /^SEL Record ID/{fl(); id=tolower(\$2); sub(/^0+/,"",id)} /^ *Timestamp/{ts=\$2} /^ *Sensor Type/{st=\$2} /^ *Sensor Number/{sn=tolower(\$2)} /^ *Event Direction/{dr=\$2} /^ *Description/{de=\$2} END{fl()}' > "\$work/list"
   fi
 fi
-echo '##SEL'; awk -F'|' -v m=\$M "\$HEXFN"' {x=\$1; gsub(/ /,"",x); if(hex(x)>m) print}' /tmp/.atlas_rot
+echo '##SEL'; awk -F'|' -v m=\$M "\$HEXFN"' {x=\$1; gsub(/ /,"",x); if(hex(x)>m) print}' "\$work/list"
 echo '##SELRAW'
-awk -F'|' -v m=\$M "\$HEXFN"' {x=\$1; gsub(/ /,"",x); if(hex(x)>m && \$4 ~ /Memory/) print "0x"x}' /tmp/.atlas_rot | head -2000 \
+awk -F'|' -v m=\$M "\$HEXFN"' {x=\$1; gsub(/ /,"",x); if(hex(x)>m && \$4 ~ /Memory/) print "0x"x}' "\$work/list" | head -2000 \
   | xargs -r -n 100 ipmitool sel get 2>/dev/null | awk -F' *: ' 'function fl(){ if(id!="" && ed!="") print id"\t"sn"\t"ed; id=sn=ed=""}
     /^SEL Record ID/{fl(); id=tolower(\$2); sub(/^0+/,"",id); if(id=="") id="0"} /^ Sensor Number/{sn=\$2} /^ Event Data/{ed=\$2} END{fl()}'
 # a CE storm can cancel the SEL reservation between reserve and clear ("Reservation cancelled or invalid"): retry
 echo '##CLEAR'; for t in 1 2 3; do o=\$(timeout 60 ipmitool sel clear 2>&1); echo "\$o"; echo "\$o" | grep -qi 'reservation' || break; sleep 1; done; sleep 3
-echo '##SELINFO'; timeout 30 ipmitool sel info 2>&1; rm -f /tmp/.atlas_rot; echo '##END'
+echo '##SELINFO'; timeout 30 ipmitool sel info 2>&1; rm -f "\$work/list"; echo '##END'
 REMOTE
   post=$(sec "$f2" SELINFO | sed -nE 's/^Entries +: *([0-9]+).*/\1/p' | head -1)
   if sec "$f2" CLEAR | grep -qiE "clearing sel|clear.*(complete|initiated)" || { [ -n "$post" ] && [ "$post" -lt "${ent:-999999}" ]; }; then

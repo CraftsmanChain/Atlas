@@ -20,7 +20,7 @@ build:
 	@echo "Building Atlas components..."
 	@mkdir -p bin
 	@mkdir -p $(TEST_GOCACHE)
-	$(GO_ENV) $(GO) build -o $(SERVER_BIN) ./cmd/server
+	$(GO_ENV) $(GO) build -ldflags "-X main.Version=$$(cat VERSION)" -o $(SERVER_BIN) ./cmd/server
 	$(GO_ENV) $(GO) build -o $(AGENT_BIN) ./cmd/agent
 	$(GO_ENV) $(GO) build -o $(DBMIGRATE_BIN) ./cmd/dbmigrate
 	$(GO_ENV) $(GO) build -o $(GPU_RISK_BIN) ./cmd/gpu-risk

@@ -1,71 +1,56 @@
-# Atlas
+# Atlas · Observability for AI compute clusters
 
-<div align="center">
-  <h3>Infrastructure Hardware Reliability Workbench</h3>
-  <p>Discover infrastructure issues earlier, understand them clearly, and turn every resolution into reusable reliability knowledge.</p>
-  <p>
-    <img alt="Project status: actively evolving" src="https://img.shields.io/badge/status-actively%20evolving-2f81f7">
-    <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-22a06b">
-  </p>
-  <p>
-    English · <a href="README_zh.md">简体中文</a>
-  </p>
-</div>
+English · [简体中文](README_zh.md) · [MIT license](LICENSE)
 
----
+Atlas helps operators trace a cluster-wide health change to a node and a device. When GPU health drops, check collection coverage first, then inspect the affected cards, ECC or XID events, and recovery records. This helps distinguish hardware faults from gaps in monitoring.
 
-## Overview
+![Atlas overview with GPU health, memory, disks, collection coverage and GPU events on sample data](docs/screenshots/overview-en.png)
 
-Atlas is a reliability workbench for GPU clusters, with a path toward broader server, storage, and network infrastructure coverage. It brings asset state, telemetry, hardware issues, and operational experience into one place, helping teams build a closed loop from discovery and assessment to resolution and verification.
+## What works today
 
-Atlas is under active development. Available capabilities are continuously refined, and early-stage capabilities may evolve between releases.
-
-## Dashboard overview
-
-The Overview page summarizes GPU, memory, and disk health alongside hardware collection coverage. Below the summary, you can review recent GPU events and see how many GPUs of each model are in the cluster.
-
-![Atlas Overview dashboard in English](docs/screenshots/overview-en.png)
-
-## Capabilities
-
-| Area | What Atlas provides | Status |
+| Area | Status | Capabilities |
 | --- | --- | --- |
-| Fleet & assets | Unified visibility into infrastructure inventory, state, and monitoring coverage | Available, continuously evolving |
-| Hardware health | Explainable GPU health and risk signals based on complementary telemetry | Available, continuously evolving |
-| Data quality | Detection of missing collection, interrupted series, identity drift, and coverage gaps | Available, continuously evolving |
-| Alert center | Centralized hardware alerts, evidence, detail views, and resolution status | Available, continuously evolving |
-| Issue analytics | Statistics for discovered, resolved, and outstanding issues with drill-down by category | Available, continuously evolving |
-| Resolution knowledge | Human-authored causes, solutions, procedures, and outcomes for future reuse | Available, continuously evolving |
-| Performance validation | Performance change analysis and post-maintenance verification workflows | Early access, continuously evolving |
-| Rules & intelligent analysis | Rules, feature foundations, and operational knowledge working together | Early access, continuously evolving |
-| Platform configuration | Environment-specific product identity and presentation settings | Available, continuously evolving |
+| Hardware | Partial | Inspect GPU inventory and health scores, DIMM and slot faults, disk SMART metrics and event history. |
+| Monitoring | Partial | Connect a Prometheus-compatible source and check scrape targets, freshness, gaps and coverage. |
+| AIOps | Partial | Review rule matches, fault reports and resolution records. The AI assistant is under development. |
+| Operator tools | Partial | Look up OS IPs by hostname and BMC addresses by OS IP, individually or in batches. |
+| Predictive maintenance | Collecting data | Gather device observations, failure examples and repair feedback for offline evaluation. Risk rankings do not estimate failure probabilities or authorize automatic isolation. |
 
-## Platform Architecture
+## Run locally
 
-The platform organizes evidence, data foundations, reliability capabilities, and operational workflows into a single product view.
+Install Go 1.24.10 or later, a C compiler for CGO, Node.js 22.13+ and npm.
 
-![Atlas platform module architecture](web/public/atlas-platform-architecture.en.svg)
+```sh
+git clone https://github.com/CraftsmanChain/Atlas.git
+cd Atlas
+npm --prefix web ci
+npm --prefix web run build
+go run ./cmd/server -config configs/local.yaml
+```
 
-## Product Principles
+Open the [local overview](http://127.0.0.1:8080/#/overview). The [local configuration](configs/local.yaml) uses SQLite with no cluster connection. The screenshot uses sample data. A new instance starts empty until you connect monitoring and supply hardware reports.
 
-- Ground every assessment in real assets and traceable evidence.
-- Distinguish hardware faults, data-quality issues, and unknown states.
-- Keep consequential operations under human control; Atlas does not autonomously drain workloads or isolate nodes.
-- Preserve the evidence behind every assessment and turn every resolution into reusable knowledge.
-- Keep capabilities explainable, testable, and open to continuous improvement.
+## Roadmap
 
-## Project Status
+### Lossless RDMA networks
 
-Atlas is being developed iteratively. The current focus is to strengthen the end-to-end reliability workflow while expanding the quality, prediction, validation, and knowledge capabilities behind it. Capability labels in this README describe product maturity rather than a fixed release promise.
+We plan to correlate both ends of each path, from the server NIC through optical transceivers and fiber cables to the switch port. This should help operators locate the source of a communication slowdown.
 
-## Contributing
+| Layer | Planned signals |
+| --- | --- |
+| Physical link | Optical transmit and receive power, module temperature, link flaps, bit errors at both cable ends, corrected and uncorrectable FEC errors |
+| Network devices | Switch port traffic, queue occupancy, drops, PFC pause duration and ECN marks |
+| Server NICs and RoCEv2 stack | Port state, RDMA throughput, congestion notification packets (CNPs), retries, timeouts and queue pair (QP) errors |
 
-Issues and pull requests are welcome. Before proposing a large change, please open an issue to align on its product scope, user impact, and validation approach. Do not include credentials, private infrastructure addresses, customer data, or other sensitive operational information in public submissions.
+Proposed rules will account for link speed, workload, duration and evidence from both endpoints. **Normal** means the link is up and metrics stay within baseline. **Abnormal** covers sustained congestion or rising correction rates. **Fault** covers link loss or uncorrectable errors accompanied by failed communication. Missing telemetry will be flagged separately. Thresholds and recovery rules still need field validation.
 
-## Security
+### Linux kernel observability
 
-Please do not disclose security vulnerabilities through a public issue. Report them privately to the project maintainers with reproduction steps and the affected version.
+We plan to align scheduling latency, CPU run queues, memory pressure and OOM events, block I/O latency, network softirqs and driver errors with GPU and RDMA events on the same node and timeline. The goal is to explain slow or interrupted training jobs.
 
-## License
+## Releases and contributions
 
-Atlas is released under the [MIT License](LICENSE).
+- Starting with **v1.0.0**, GitHub `main` carries v1.x.x and predictive maintenance research.
+- The [stable branch](https://github.com/CraftsmanChain/Atlas/tree/codex/gitlab-v0) tracks the GitLab v0.x.x edition. The two lines ship independently.
+
+[Issues](https://github.com/CraftsmanChain/Atlas/issues) and pull requests are welcome. Include reproduction steps and sanitized examples. Before submitting, run `make test`, `npm --prefix web test`, `npm --prefix web run lint` and the web build above.

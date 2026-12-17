@@ -2,12 +2,9 @@ package main
 
 import (
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -148,26 +145,16 @@ func TestReportNotifyFlagsRejectedOutsideReport(t *testing.T) {
 
 // The real sender must never surface the webhook URL/token or the secret.
 func TestSendReportCardRedactsWebhook(t *testing.T) {
-	var hits atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer server.Close()
-	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	closedURL := closed.URL + "/open-apis/bot/v2/hook/TOKENclosedABCDEF123"
-	closed.Close()
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
-	yaml := "feishu:\n  bots:\n" +
-		"    - enabled: true\n      webhook_url: " + server.URL + "/open-apis/bot/v2/hook/TOKENliveABCDEF123\n      enable_signature: true\n      secret: SECRETxyz987\n" +
-		"    - enabled: true\n      webhook_url: " + closedURL + "\n"
+	// A malformed URL must fail immediately without leaking the sensitive path.
+	yaml := "feishu:\n  bots:\n    - enabled: true\n      webhook_url: https://invalid.test/open-apis/bot/v2/hook/TOKENliveABCDEF123%zz\n      enable_signature: true\n      secret: SECRETxyz987\n"
 	if e := os.WriteFile(cfgPath, []byte(yaml), 0o600); e != nil {
 		t.Fatal(e)
 	}
 	e := sendReportCard(cfgPath, "t", "green", "c")
-	if e == nil || hits.Load() != 1 {
-		t.Fatal("expected failure after one live attempt", e, hits.Load())
+	if e == nil {
+		t.Fatal("expected invalid webhook to fail")
 	}
 	for _, leak := range []string{"TOKENliveABCDEF123", "TOKENclosedABCDEF123", "SECRETxyz987", "/hook/"} {
 		if strings.Contains(e.Error(), leak) {

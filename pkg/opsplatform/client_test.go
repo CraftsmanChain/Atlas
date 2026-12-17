@@ -202,3 +202,18 @@ func TestOriginRedirectTLSAndConcurrentTokenBoundaries(t *testing.T) {
 		t.Fatal("canceled request succeeded")
 	}
 }
+
+func TestForbiddenListsExposeOnlySafeDiagnostics(t *testing.T) {
+	c, server := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			tokenResponse(w)
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `{"errorCode":40301,"error":"insufficient_scope","message":"private fixture"}`)
+	})
+	_, err := c.List(context.Background(), server.URL+"/machines")
+	if err == nil || err.Error() != "GET list page 1: platform HTTP status 403 (insufficient_scope) upstream_code=40301" {
+		t.Fatalf("unexpected sanitized error: %v", err)
+	}
+}

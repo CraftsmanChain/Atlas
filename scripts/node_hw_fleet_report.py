@@ -6,7 +6,7 @@ Usage: node_hw_fleet_report.py <day-dir> [<out-json>]
   Reads  the previous day dir (sibling, latest earlier date that has smart.tsv) for day-over-day deltas
   Writes <day-dir>/fleet-hw.json (or <out-json>); stdlib only, read-only toward nodes.
 
-Rules (node-hw-rules-v1) are status/degradation rules only - no probability, no action:
+Rules (memory v2.4, disk v1.2) are status/degradation rules only - no probability, no action:
   disk  critical : SMART overall failed; NVMe critical_warning>0; pending(197)>0; offline_uncorrect(198)>0;
                    reported_uncorrect(187)>0; NVMe available_spare<=10%; media_errors grew vs previous day;
                    storcli predictive failure>0
@@ -15,16 +15,21 @@ Rules (node-hw-rules-v1) are status/degradation rules only - no probability, no 
         attention: reallocated(5)>0 static; wear>=50%; CRC(199) grew; cmd_timeout(188) grew; NVMe error-log grew;
                    temperature>=60C
         (static CRC is NOT flagged - PM883/PM893 carry a model-wide historical CRC baseline)
-  memory critical: SEL uncorrectable ECC in last 30d; HardwareCorrupted>0; kernel mem_offline; SEL 'Memory Device
-                   Disabled' in last 30d
-        warning  : SEL correctable ECC >=100 in last 7d or 'logging limit reached' in 30d; kernel EDAC CE/UE lines
-        attention: any SEL correctable ECC in last 30d; SEL uncorrectable ECC older than 30d;
-                   kernel 'Machine check events logged' (undecoded MCE, no EDAC error line)
+  memory critical: new UE or newly isolated pages during collection or since yesterday, confirmed disabled DIMM still absent
+        warning  : DIMM deficit or capacity drop with usable inventory
+                   BMC health alerts, repeated recent SEL CE corroborated by EDAC
+        attention: corrected errors increased during collection or since yesterday
+        history  : SEL and kernel events, cumulative EDAC counters and previously isolated pages
   v1.1 (2026-11-24): kernel EDAC/MCE counts error lines only (driver-init lines ignored); per-slot memory
                    issues mapped to dmidecode slot/SN/part ("dimm_issues"); unmonitored nodes moved to excluded.
   v1.2 (2026-11-24): memory windows counted from the cross-day ledger (node_hw_ledger.py); DIMM slot decoded from raw
                    SEL event data per board (selraw.tsv/board.tsv); disk 'slot'; snapshot gains 'ledger' + 'events'.
   life (SSD only): remaining_days = power_on_hours*(100-wear)/wear/24 at the lifetime-average wear rate (wear>=1).
+  v2.4 (2026-12-15): grade new counter and BMC signals alongside confirmed inventory faults.
+  v2.3 (2026-12-15): paired EDAC reads, independent BMC review and SSH observability.
+  v2.2 (2026-12-14): grade only snapshot state, separate historical evidence from current DIMM issues.
+  v2.1 (2026-12-02): MEM-H2 critical only while the disabled DIMM is still missing from dmidecode; a DIMM that is
+       back -> MEM-H16 attention, dimm_issues carry disabled_state + disabled_days (state history).
   v2.0 (2026-11-27, memory plan v1.2): memory rules replaced by node-hw-rules-v2.0 (scripts/node_hw_mem_rules.py:
                    presence MEM-S1..S4, observability MEM-O1..O7 with the visibility matrix configs/node-hw-mem-platforms.tsv,
                    health MEM-H1..H15; hit codes mem_*); dimm_issues one row per SN (R-1); SEL rows parsed by
@@ -39,7 +44,7 @@ import node_hw_ledger as ledger  # noqa: E402
 import node_hw_mem_rules as R  # noqa: E402
 from collections import Counter, defaultdict
 
-RULES = R.RULES                  # memory node-hw-rules-v2.0 (plan v1.2); disk rules unchanged since v1.2
+RULES = R.RULES                  # memory node-hw-rules-v2.4; disk rules unchanged since v1.2
 DISK_RULES = "node-hw-rules-v1.2"
 csv.field_size_limit(1 << 24)
 LEVEL_RANK = {"critical": 3, "warning": 2, "attention": 1, "clear": 0}
@@ -89,6 +94,89 @@ def node_text(day_dir, ip):
 def section(text, name):
     m = re.search(r"^##%s\n(.*?)(?=^##[A-Z]|\Z)" % name, text, re.M | re.S)
     return m.group(1) if m else ""
+
+
+def edac_rows(block):
+    """Parse distinct counter families. Never sum parent and child rows.
+    Legacy labels lack stable sysfs identities, so they are display-only."""
+    groups = defaultdict(dict)
+    invalid = set()
+    for line in block.splitlines():
+        if line.startswith("#mc "):
+            kind = "mc"
+            key = line.split("\t", 1)[0][4:]
+            if not re.fullmatch(r"#mc mc[0-9]+\t[^\t]*\tce=[0-9]+\tue=[0-9]+", line):
+                invalid.add(kind)
+        elif line.startswith("#entry "):
+            key = line.split("\t", 1)[0][7:]
+            match = re.fullmatch(r"mc[0-9]+/(dimm|rank)[0-9]+", key)
+            if not match:
+                invalid.update(("dimm", "rank"))
+                continue
+            kind = match[1]
+        elif "\tce=" in line:
+            kind = "legacy"
+            key = str(len(groups[kind]))
+        else:
+            continue
+        counts = re.search(r"\tce=([0-9]+)\tue=([0-9]+)$", line)
+        if not counts or key in groups[kind]:
+            invalid.add(kind)
+            continue
+        groups[kind][key] = (int(counts[1]), int(counts[2]))
+    return {k: v for k, v in groups.items() if v and k not in invalid}
+
+
+def counter_totals(rows, count_key):
+    return {count_key: len(rows), "ce": sum(v[0] for v in rows.values()), "ue": sum(v[1] for v in rows.values())}
+
+
+def counter_delta(before, after, first_mem, last_mem):
+    """Compare complete, monotonic counter families with stable sysfs identities."""
+    delta = {}
+    for kind, rows in after.items():
+        old = before.get(kind)
+        if kind == "legacy" or not old or rows.keys() != old.keys():
+            continue
+        changes = [(ce - old[k][0], ue - old[k][1]) for k, (ce, ue) in rows.items()]
+        if any(min(pair) < 0 for pair in changes):
+            continue
+        # A controller may mirror its children. Use the largest observed
+        # increase, retaining the individual family totals separately.
+        for i, name in enumerate(("ce", "ue")):
+            delta[name] = max(delta.get(name, 0), sum(pair[i] for pair in changes))
+    old_hc = re.search(r"^HardwareCorrupted:[ \t]+(\d+) kB$", first_mem, re.M)
+    hc = re.search(r"^HardwareCorrupted:[ \t]+(\d+) kB$", last_mem, re.M)
+    if old_hc and hc and int(hc[1]) >= int(old_hc[1]):
+        delta["bad_kb"] = int(hc[1]) - int(old_hc[1])
+    return delta
+
+
+def final_edac(text):
+    return edac_rows(section(text, "EDAC")) if "\n##MEM\n" in text else {}
+
+
+def memory_readings(text):
+    first = section(text, "EDACBASE")
+    after = final_edac(text)
+    delta = counter_delta(edac_rows(first), after, first, section(text, "MEM"))
+    return {"edac_mc": counter_totals(after["mc"], "controllers") if "mc" in after else None,
+            "edac_entries": {k: counter_totals(v, "entries") for k, v in after.items() if k != "mc"},
+            "session_delta": delta}
+
+
+def interval_changes(previous, text):
+    """Reject reboot, missing and reset baselines."""
+    def boot(t):
+        meta = section(t, "META")
+        epoch, age = re.search(r"^node_time=(\d+)$", meta, re.M), re.search(r"^uptime_s=(\d+)(?:\.\d+)?$", meta, re.M)
+        return int(epoch[1]) - int(age[1]) if epoch and age else None
+
+    start, end = boot(previous), boot(text)
+    if start is None or end is None or abs(start - end) > 2:
+        return {}
+    delta = counter_delta(final_edac(previous), final_edac(text), section(previous, "MEM"), section(text, "MEM"))
+    return {k: v for k, v in delta.items() if v}
 
 
 def monitored_ips():
@@ -279,12 +367,19 @@ def write_mem_report(day_dir, report, extra):
     ms = report["summary"]["memory"]
     L = ["", "## 内存（规则 %s，可见性矩阵 %s）" % (report["rule_versions"]["memory"], ms["platform_matrix"]), ""]
     o = ms["observability"]
-    L.append("- 节点 %d：严重 %d / 警告 %d / 关注 %d；可观测性 完整 %d / 受限 %d / 不可见 %d；CE 可见平台 %d 台（%.0f%%）、%d 根条" % (
+    L.append("- 节点 %d：严重 %d / 警告 %d / 关注 %d；SSH 只读 正常 %d / 未核实 %d / 不可用 %d；SEL CE 可见平台 %d 台（%.0f%%）、%d 根条" % (
         ms["nodes"], ms["by_level"]["critical"], ms["by_level"]["warning"], ms["by_level"]["attention"], o["full"], o["limited"], o["blind"],
         ms["ce_visible_nodes"], 100 * (ms["ce_visible_ratio"] or 0), ms["ce_visible_dimms"]))
+    L.append("- SSH 可执行只读命令即为可观测。新增 UE 或隔离坏页为严重，持续 SEL CE 且 EDAC 有 CE、BMC 健康异常为警告，新增 CE 至少为关注。")
+    for m in report["memory"]:
+        if m["hits"]:
+            L.append("  - %s %s %s" % (m["ip"], {"critical": "严重", "warning": "警告", "attention": "关注"}[m["level"]], "、".join(m["hits"])))
+    L.append("- 历史故障记录涉及 %d 台。旧日志和累计值本身不触发告警。" % ms["history_nodes"])
     q = ms["quality"]
-    L.append("- 告警质量：条级警告 %d 根（较上一快照新增 %d，7 天新增 %d，目标 ≤5/周）；节点级警告+严重 %d 台（新增 %d，7 天新增 %d，目标 ≤10/周）" % (
-        q["dimm_warnings"], q["new_dimm_warnings"], q["new_dimm_warnings_7d"], q["node_warnings"], q["new_node_warnings"], q["new_node_warnings_7d"]))
+    if q["comparable"]:
+        L.append("- 与上一快照相比，新增条级警告 %d 根，新增节点故障 %d 台。" % (q["new_dimm_warnings"], q["new_node_warnings"]))
+    else:
+        L.append("- 暂无相同规则的上一快照，本次仅建立基线。")
     rc = ms["recon"]
     if rc is None:
         L.append("- BMC 计数对账：VM 不可用，未做")
@@ -532,8 +627,9 @@ def main():
     # MEM-S4: configured speed is judged against the platform norm, not against the DIMM's rated speed (2026-12-01)
     ctx["speed_norm"] = R.speed_norms(dimm_rec, lambda ip: (R.platform_of(matrix, board.get(ip, ""), "") or {}).get("platform") or board.get(ip, ""))
     memory, state_rows = [], []
+    adjacent = prev and os.path.basename(prev) == (day_date - dt.timedelta(days=1)).isoformat()
     for ip, st in sorted(status.items()):
-        if st["status"] not in ("ok",) and not st["status"].startswith("partial"):
+        if st["status"] != "ok" and not st["status"].startswith("partial"):
             continue
         full = node_text(day_dir, ip)
         txt = section(full, "MEM")
@@ -550,7 +646,21 @@ def main():
                 "board": board.get(ip, ""), "product": prod.group(1).strip() if prod else "", "dimm_rec": dimm_rec.get(ip, []),
                 "hw_corrupted_kb": int(hc.group(1)) if hc else None, "memtotal_kb": int(mt.group(1)) if mt else None,
                 "edac": edac_err, "mce": mce_err, "mem_offline": k.get("mem_offline", 0), "flags": st.get("flags", "")}
+        readings = memory_readings(full)
+        base["session_delta"] = readings["session_delta"]
+        counters = [r for r in [readings["edac_mc"], *readings["edac_entries"].values()] if r]
+        base["edac_ce"] = any(r["ce"] for r in counters)
+        has_edac = base["edac_ce"] or any(r["ue"] for r in counters)
+        if adjacent and (base["hw_corrupted_kb"] or has_edac):
+            base["interval_delta"] = interval_changes(node_text(prev, ip), full)
+        base["ssh_readable"] = st["status"] == "ok" or bool(re.search(r"^(hostname|node_time|kernel)=.+", meta, re.M))
         m = R.evaluate_node(ip, ctx, base)
+        hostname = re.search(r"^hostname=([^\r\n]+)", meta, re.M)
+        if hostname:
+            m["hostname"] = hostname[1].strip()
+        m.update(readings)
+        if has_edac:
+            m["history"]["hits"].append("edac_mc_cumulative")
         if unparsed.get(ip):
             m["sel_unparsed"] = dict(unparsed[ip])
         memory.append(m)
@@ -580,7 +690,7 @@ def main():
         if e["ip"] in excluded or e["kind"] == "limit" or not (since <= e["date"] <= day):
             continue
         where = e["sn"] or e["text_loc"] or e["sensor"] or "?"
-        k = (e["ip"], where, e["kind"], e["date"])
+        k = (e["ip"], where, e["kind"], e["date"], e["slot"], e["bank"], e["text_loc"])
         a_ = agg.get(k)
         if a_ is None:
             a_ = agg[k] = {"type": "memory", "ip": e["ip"], "host": nodes.get(e["ip"], {}).get("host", ""), "date": e["date"],
@@ -662,6 +772,7 @@ def main():
     dk, nk = warn_keys(memory)
     week_new_d = week_new_n = 0
     prev_dk = prev_nk = None
+    comparable = False
     for back in sorted((d for d in os.listdir(os.path.dirname(os.path.abspath(day_dir))) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", d)
                         and (day_date - dt.timedelta(days=6)).isoformat() <= d < day), reverse=True):
         pj = os.path.join(os.path.dirname(os.path.abspath(day_dir)), back, "fleet-hw.json")
@@ -673,19 +784,25 @@ def main():
         if prev_dk is None:
             if pr.get("rule_version") == RULES:
                 prev_dk, prev_nk = warn_keys(pr.get("memory", []))
+                comparable = True
             else:
                 prev_dk, prev_nk = set(), set()
         week_new_d += q.get("new_dimm_warnings", 0) if pr.get("rule_version") == RULES else 0
         week_new_n += q.get("new_node_warnings", 0) if pr.get("rule_version") == RULES else 0
-    new_d = len(dk - prev_dk) if prev_dk is not None else len(dk)
-    new_n = len(nk - prev_nk) if prev_nk is not None else len(nk)
+    new_d = len(dk - prev_dk) if comparable else 0
+    new_n = len(nk - prev_nk) if comparable else 0
     obs = Counter(m["observability"]["level"] for m in memory)
+    # Include failures in SSH coverage without inventing healthy memory rows.
+    for row in node_rows:
+        if row["status"] != "ok" and not row["status"].startswith("partial"):
+            obs["limited" if row["status"] == "missing" else "blind"] += 1
     quality = {"dimm_warnings": len(dk), "node_warnings": len(nk), "new_dimm_warnings": new_d, "new_node_warnings": new_n,
                "new_dimm_warnings_7d": week_new_d + new_d, "new_node_warnings_7d": week_new_n + new_n,
-               "baseline": "first rules-v2 snapshot" if prev_dk is None or not prev_dk and not prev_nk and week_new_d == 0 else "previous rules-v2 snapshot"}
+               "comparable": comparable, "baseline": "previous same-rule snapshot" if comparable else "initial snapshot"}
     vis_nodes = [m for m in memory if m["observability"]["ce_source"].startswith("sel")]
     recon_rows = mem_extra["recon"] or []
     mem_summary = {"nodes": len(memory), "by_level": lv(memory), "by_rule": dict(rulem.most_common()),
+                   "history_nodes": sum(bool(m["history"]["hits"] or m["history"]["dimm_issues"]) for m in memory),
                    "dimms": sum(m["dimms"] for m in memory), "quality": quality,
                    "observability": {k: obs.get(k, 0) for k in ("full", "limited", "blind")},
                    "observability_by_code": dict(Counter(c for m in memory for c in m["observability"]["codes"]).most_common()),

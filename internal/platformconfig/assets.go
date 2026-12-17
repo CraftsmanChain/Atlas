@@ -145,7 +145,7 @@ func assetConfigView(row api.LXOPAssetConfig) AssetConfigView {
 		AuthType: assetAuthType(row.AuthType), TokenURL: row.TokenURL, CACertPEM: row.CACertPEM,
 		ClientIDConfigured: row.ClientID != "", ClientSecretConfigured: len(row.ClientSecretCiphertext) > 0,
 		OpsHostURL: row.OpsHostURL, AssetMachineURL: row.AssetMachineURL,
-		DataCenterID: row.DataCenterID, AssetDataCenterID: row.AssetDataCenterID, InsecureSkipVerify: row.InsecureSkipVerify,
+		DataCenterID: row.DataCenterID, AssetDataCenterID: assetSiteID(row.AssetDataCenterID), InsecureSkipVerify: row.InsecureSkipVerify,
 		Enabled: row.Enabled, APIKeyConfigured: len(row.APIKeyCiphertext) > 0,
 		LastSyncStatus: row.LastSyncStatus, LastSyncError: row.LastSyncError,
 		LastSyncAt: row.LastSyncAt, LastOpsHostCount: row.LastOpsHostCount,
@@ -198,11 +198,11 @@ func (s *AssetSource) SaveConfig(input AssetConfigInput) (api.LXOPAssetConfig, e
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		row.ID = singletonID
 	}
-	previousAssetDC := row.AssetDataCenterID
+	previousAssetDC := assetSiteID(row.AssetDataCenterID)
 	if input.AssetDataCenterID != nil {
-		row.AssetDataCenterID = strings.TrimSpace(*input.AssetDataCenterID)
+		row.AssetDataCenterID = assetSiteID(strings.TrimSpace(*input.AssetDataCenterID))
 	}
-	connectionChanged := previousAssetDC != row.AssetDataCenterID || row.OpsHostURL != input.OpsHostURL || row.AssetMachineURL != input.AssetMachineURL || row.DataCenterID != input.DataCenterID || (input.AuthType != "" && assetAuthType(row.AuthType) != input.AuthType) || row.TokenURL != input.TokenURL || input.ClientSecret != "" || input.APIKey != ""
+	connectionChanged := previousAssetDC != assetSiteID(row.AssetDataCenterID) || row.OpsHostURL != input.OpsHostURL || row.AssetMachineURL != input.AssetMachineURL || row.DataCenterID != input.DataCenterID || (input.AuthType != "" && assetAuthType(row.AuthType) != input.AuthType) || row.TokenURL != input.TokenURL || input.ClientSecret != "" || input.APIKey != ""
 	if input.AuthType == "" {
 		input.AuthType = assetAuthType(row.AuthType)
 	}

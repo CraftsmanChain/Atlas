@@ -284,8 +284,8 @@ main { min-height:100vh; margin-left:var(--sidebar-width); }.topbar { position:s
 @media(max-width:560px){.status-grid{grid-template-columns:1fr}}
 /* Overview v2 (11-24): status cards share one row; .card defaults to span 3 which stacked them */
 .status-grid>.status-card { grid-column:auto; padding:18px 18px 16px; gap:12px; }
-.status-bar { display:flex; gap:2px; height:6px; border-radius:3px; overflow:hidden; background:var(--surface-3); }
-.status-bar i { display:block; height:100%; }
+.status-bar { display:flex; width:100%; height:6px; border-radius:3px; overflow:hidden; background:var(--surface-3); }
+.status-bar i { display:block; flex:0 1 0; min-width:1px; height:100%; }
 .status-bar .tone-danger { background:var(--red); }.status-bar .tone-warning { background:var(--amber); }.status-bar .tone-info { background:var(--cyan); }.status-bar .tone-healthy { background:color-mix(in srgb,var(--green) 55%,var(--surface-3)); }
 .overview-page .card-head h2 { font-size:15px; }
 .overview-events .event-list { max-height:520px; overflow:auto; }
@@ -307,3 +307,10 @@ main { min-height:100vh; margin-left:var(--sidebar-width); }.topbar { position:s
 td, .metric strong, .badge, .num, strong { font-variant-numeric: tabular-nums; }
 
 .empty.construction { min-height:260px; text-align:center; }.empty.construction b { font-size:15px; color:var(--text); }.empty.construction span { max-width:560px; line-height:1.7; color:var(--muted); }
+
+/* Event list: share one column track across rows so severity badges of different
+   label length (Critical / Warning / Attention, 严重 / 警告 / 关注) line up and the
+   title column starts at the same x in both languages. */
+.event-list { grid-template-columns:auto minmax(0,1fr) auto; }
+.event-list>button,.event-list>.event-row { grid-column:1 / -1; grid-template-columns:subgrid; }
+.event-list>.event-row>.badge,.event-list>button>.badge { justify-self:start; }

@@ -5,7 +5,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
 output_dir="${OUTPUT_DIR:-$repo_root/bin/linux-amd64}"
-version="${VERSION:-dev}"
+version="${VERSION:-$(cat VERSION)}"
 commit="${COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)}"
 build_time="${BUILD_TIME:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 mkdir -p "$output_dir"

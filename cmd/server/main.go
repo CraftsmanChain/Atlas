@@ -111,6 +111,7 @@ func main() {
 		ingestionStaleAfter,
 	)
 	inventoryHandler := inventory.NewHandler(db)
+	lookupHandler := inventory.NewLookupHandler(db)
 	healthHandler := health.NewHandler(db)
 	diskHealthHandler := diskhealthapi.NewHandler(diskhealthapi.NewService(db))
 	evidenceHandler := evidence.NewHandler(evidence.NewService(db))
@@ -199,6 +200,7 @@ func main() {
 			log.Printf("Inventory sync disabled: %v", clientErr)
 		} else {
 			monitoringSource.SetApplier(prometheusClient.SetBaseURL)
+			lookupHandler.SetQuerier(prometheusClient)
 			monitoringInterval := parseDurationOrDefault("monitoring reconciliation", cfg.Inventory.TargetSyncInterval, 10*time.Minute)
 			fullInterval := parseDurationOrDefault("full reconciliation", cfg.Inventory.FullSyncInterval, 24*time.Hour)
 			inventoryService := inventory.NewService(db, prometheusClient, cfg.Inventory)
@@ -326,6 +328,8 @@ func main() {
 	mux.HandleFunc("/api/v1/inventory/changes", inventoryHandler.HandleChanges)
 	mux.HandleFunc("/api/v1/inventory/source-assets", inventoryHandler.HandleSourceAssets)
 	mux.HandleFunc("/api/v1/inventory/reconciliation", inventoryHandler.HandleReconciliation)
+	mux.HandleFunc("/api/v1/tools/lookup/batch-access", lookupHandler.HandleBatchAccess)
+	mux.HandleFunc("/api/v1/tools/lookup", lookupHandler.HandleLookup)
 	mux.HandleFunc("/api/v1/health/summary", healthHandler.HandleSummary)
 	mux.HandleFunc("/api/v1/health/gpus", healthHandler.HandleScores)
 	mux.HandleFunc("/api/v1/health/runs", healthHandler.HandleRuns)

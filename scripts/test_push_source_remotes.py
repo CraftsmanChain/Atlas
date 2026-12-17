@@ -20,6 +20,8 @@ class PushTests(unittest.TestCase):
         self.run_git('init', '-b', 'main')
         self.run_git('config', 'user.name', 'fixture')
         self.run_git('config', 'user.email', 'fixture@example.invalid')
+        self.flags = []
+        (self.repo / 'VERSION').write_text('v1.0.0')
         (self.repo / 'source.txt').write_text('committed source')
         self.run_git('add', '.')
         self.run_git('commit', '-m', 'fixture')
@@ -36,10 +38,62 @@ class PushTests(unittest.TestCase):
         return subprocess.check_output([REAL_GIT, *args], cwd=self.repo, stderr=subprocess.DEVNULL, text=True).strip()
 
     def invoke(self):
-        return subprocess.run(['bash', str(SCRIPT), '--push-only'], cwd=self.repo, env=self.env,
+        return subprocess.run(['bash', str(SCRIPT), '--push-only', *self.flags], cwd=self.repo, env=self.env,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=12)
 
+    def stable(self):
+        self.run_git('switch', '-c', 'codex/gitlab-v0')
+        (self.repo / 'VERSION').write_text('v0.120.162')
+        self.run_git('commit', '-am', 'maintenance line')
+        self.flags = ['--gitlab']
+
+    def heads(self, index):
+        return self.run_git('--git-dir', str(self.targets[index]), 'for-each-ref',
+                            '--format=%(refname:short)', 'refs/heads').splitlines()
+
+    def test_default_and_opt_in_are_isolated(self):
+        self.env['GIT_REMOTE'] = str(self.targets[1])
+        self.assertEqual(self.invoke().returncode, 0)
+        main = self.run_git('rev-parse', 'HEAD')
+        self.assertEqual(self.heads(0), ['main'])
+        self.assertEqual(self.heads(1), [])
+        self.flags = ['--gitlab']
+        self.assertNotEqual(self.invoke().returncode, 0)
+        self.env['BRANCH'] = 'codex/gitlab-v0'
+        self.assertNotEqual(self.invoke().returncode, 0)
+        self.assertEqual(self.heads(1), [])
+        self.stable()
+        self.flags = []
+        self.env['BRANCH'] = 'main'
+        self.assertNotEqual(self.invoke().returncode, 0)
+        del self.env['BRANCH']
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertEqual(self.heads(0), ['codex/gitlab-v0', 'main'])
+        self.assertEqual(self.heads(1), [])
+        self.assertEqual(self.run_git('--git-dir', str(self.targets[0]), 'rev-parse', 'main'), main)
+
+    def test_private_history_stays_on_gitlab(self):
+        self.stable()
+        self.run_git('remote', 'add', 'origin', str(self.targets[1]))
+        del self.env['GITLAB_PUSH_TARGET']
+        private = self.run_git('commit-tree', 'HEAD^{tree}', '-m', 'private history')
+        bridge = self.run_git('commit-tree', 'HEAD^{tree}', '-p', private, '-p', 'HEAD', '-m', 'bridge')
+        self.run_git('push', 'origin', bridge + ':refs/heads/main')
+        (self.repo / 'source.txt').write_text('stable patch')
+        self.run_git('commit', '-am', 'patch')
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.run_git('rev-parse', 'origin/main^2'), self.run_git('rev-parse', 'HEAD'))
+        self.assertEqual(self.run_git('rev-parse', 'origin/main^{tree}'), self.run_git('rev-parse', 'HEAD^{tree}'))
+        self.assertEqual(self.run_git('--git-dir', str(self.targets[0]), 'rev-parse', 'codex/gitlab-v0'),
+                         self.run_git('rev-parse', 'HEAD'))
+        self.assertEqual(self.invoke().returncode, 0)
+        extra = self.run_git('commit-tree', 'HEAD^{tree}', '-p', 'origin/main', '-m', 'independent')
+        self.run_git('push', 'origin', extra + ':refs/heads/main')
+        self.assertNotEqual(self.invoke().returncode, 0)
+
     def test_real_two_bare_repositories_and_no_deployment(self):
+        self.stable()
         sentinels = self.root / 'sentinels'
         sentinels.mkdir()
         for tool in ['ssh', 'npm', 'rsync', 'curl', 'jq']:
@@ -49,11 +103,12 @@ class PushTests(unittest.TestCase):
         self.env['PATH'] = str(sentinels) + ':' + self.env['PATH']
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stdout)
-        for target in self.targets:
-            actual = subprocess.check_output([REAL_GIT, '--git-dir', str(target), 'rev-parse', 'main'], text=True).strip()
+        for target, branch in zip(self.targets, ['codex/gitlab-v0', 'main']):
+            actual = subprocess.check_output([REAL_GIT, '--git-dir', str(target), 'rev-parse', branch], text=True).strip()
             self.assertEqual(actual, self.run_git('rev-parse', 'HEAD'))
 
     def test_failed_first_still_pushes_second(self):
+        self.stable()
         self.env['GITHUB_PUSH_TARGET'] = str(self.root / 'missing.git')
         result = self.invoke()
         self.assertNotEqual(result.returncode, 0)
@@ -69,6 +124,7 @@ class PushTests(unittest.TestCase):
         self.env.update(PATH=str(tools) + ':' + self.env['PATH'], REAL_GIT=REAL_GIT, MARKERS=str(self.root))
 
     def test_pushes_begin_concurrently(self):
+        self.stable()
         self.mock_git('''assert sys.argv[4].split(':')[0]==os.environ['PINNED_SHA']
 label=Path(sys.argv[3]).name
 Path(os.environ['MARKERS'],label+'.started').touch()
@@ -82,6 +138,7 @@ sys.exit(93)
         result = self.invoke(); self.assertEqual(result.returncode, 0, result.stdout)
 
     def test_timeout_does_not_prevent_other_destination(self):
+        self.stable()
         self.mock_git("if 'github' in sys.argv[3]:time.sleep(20)\nsys.exit(0)\n")
         self.env['GIT_PUSH_TIMEOUT_SECONDS'] = '.2'
         result = self.invoke()
@@ -121,7 +178,8 @@ sys.exit(93)
         for args in [('add','.'),('commit','-m','ahead'),('push','origin','main')]:
             subprocess.run([REAL_GIT,'-C',str(other),*args],check=True,capture_output=True)
         result=self.invoke();self.assertNotEqual(result.returncode,0)
-        self.assertIn('[GitHub] FAILED',result.stdout);self.assertIn('[GitLab] SUCCESS',result.stdout)
+        self.assertIn('[GitHub] FAILED',result.stdout)
+        self.assertEqual(self.heads(1), [])
 
 
 if __name__ == '__main__':

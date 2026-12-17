@@ -11,7 +11,7 @@ import (
 
 const healthRuleEventSource = "health_rule"
 
-func reconcileFaultEvents(tx *gorm.DB, asset api.GPUAsset, score api.GPUHealthScore, hits []ruleHit, confidence string, observedAt time.Time, ruleVersion string) error {
+func reconcileFaultEvents(tx *gorm.DB, asset api.GPUAsset, score api.GPUHealthScore, hits []ruleHit, metrics api.FloatMap, confidence string, observedAt time.Time, ruleVersion string) error {
 	active := make(map[string]struct{}, len(hits))
 	for _, hit := range hits {
 		episodeKey := fmt.Sprintf("%s:%s", asset.CurrentUUID, hit.code)
@@ -66,7 +66,7 @@ func reconcileFaultEvents(tx *gorm.DB, asset api.GPUAsset, score api.GPUHealthSc
 	}
 
 	// Missing telemetry is not evidence of recovery. Keep prior events open until
-	// the GPU is observable again and the corresponding rule no longer matches.
+	// the GPU is observable again and recovery is verified for the rule.
 	if confidence == "D" {
 		return nil
 	}
@@ -74,12 +74,49 @@ func reconcileFaultEvents(tx *gorm.DB, asset api.GPUAsset, score api.GPUHealthSc
 	if err := tx.Where("gpu_uuid = ? AND source = ? AND state = ?", asset.CurrentUUID, healthRuleEventSource, "open").Find(&openEvents).Error; err != nil {
 		return err
 	}
+	open := make(map[string]struct{}, len(openEvents))
 	for _, event := range openEvents {
+		open[event.RuleCode] = struct{}{}
 		if _, stillActive := active[event.RuleCode]; stillActive {
 			continue
 		}
+		// The rule no longer matching is not proof of recovery (see recovery.go).
+		if ok, _ := recoveryVerified(event.RuleCode, metrics, asset.ModelName); !ok {
+			continue
+		}
 		recoveredAt := observedAt
-		if err := tx.Model(&event).Updates(map[string]any{"state": "recovered", "recovered_at": &recoveredAt}).Error; err != nil {
+		if err := tx.Model(&event).Updates(map[string]any{"state": "recovered", "recovered_at": &recoveredAt, "recovery_rule_version": ruleVersion}).Error; err != nil {
+			return err
+		}
+	}
+	return reopenUnverifiedRecoveries(tx, asset, metrics, active, open)
+}
+
+// reopenUnverifiedRecoveries reopens the latest event of a latching rule when
+// pre-v1.8 logic closed it and the GPU still shows the fault now.
+func reopenUnverifiedRecoveries(tx *gorm.DB, asset api.GPUAsset, metrics api.FloatMap, active, open map[string]struct{}) error {
+	for _, code := range latchingRules {
+		if _, ok := active[code]; ok {
+			continue
+		}
+		if _, ok := open[code]; ok {
+			continue
+		}
+		if !stillFaulty(code, metrics) {
+			continue
+		}
+		var event api.GPUFaultEvent
+		err := tx.Where("episode_key = ?", fmt.Sprintf("%s:%s", asset.CurrentUUID, code)).Order("id DESC").First(&event).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if event.State != "recovered" || event.RecoveryRuleVersion != "" {
+			continue
+		}
+		if err := tx.Model(&event).Updates(map[string]any{"state": "open", "recovered_at": nil}).Error; err != nil {
 			return err
 		}
 	}

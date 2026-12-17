@@ -1,5 +1,8 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, ListOrdered, Loader2, RefreshCw, Search, ServerCrash, ShieldAlert, X } from 'lucide-react';
+import { dimmSlot, disableText, edacText, ueLocations, type EdacCounters } from './memoryEvidence';
+import { useMemorySignals } from './useMemorySignals';
+import { hasHistory, matchesMemoryIssue, memorySnapshot, memoryRuleLevels, withRecentSignals } from './memorySnapshot.ts';
 import './HardwareFleet.css';
 
 
@@ -13,42 +16,54 @@ type Disk = {
   raid?: { slot: string; state: string; media_err: number | null; other_err: number | null; pred_fail: number | null };
   hits: string[]; level: Level; life_days?: number;
 };
-type Memory = {
+type CounterDelta = { ce?: number; ue?: number; bad_kb?: number };
+export type Memory = {
+  edac_entries?: Record<string, { entries: number; ce: number; ue: number }>;
+  session_delta?: CounterDelta;
+  review?: { hits: string[]; dimm_issues: DimmIssue[]; interval_delta?: CounterDelta }; // v2.3 archive only
+  recent?: RtEvent[]; interval_delta?: CounterDelta; fresh_sel_ce?: number;
+  hostname?: string; ce_total?: number;
+  redfish_at?: string; history?: { hits: string[]; dimm_issues: DimmIssue[]; redfish?: { time?: string; slot?: string; sn?: string; health: string }[] }; disabled_unknown?: number;
   ip: string; host: string; kind: string; dimms: number; mem_gb: number; hw_corrupted_kb: number | null; edac: number; mce: number; mem_offline: number;
-  ce_7d?: number; ce_30d?: number; ue_30d?: number; ue_total?: number; ue_last?: string; ce_last?: string; disabled_30d?: number; limit_30d?: number; locs?: string[];
-  dimm_issues?: DimmIssue[];
+  ce_7d?: number; ce_30d?: number; ue_30d?: number; ue_total?: number; ue_last?: string; ce_last?: string; disabled_30d?: number; disabled_now?: number; disabled_hist?: number; limit_30d?: number; locs?: string[];
+  edac_mc?: EdacCounters | null; dimm_issues?: DimmIssue[];
   hits: string[]; level: Level;
-  // rules v2 (node-hw-rules-v2.0, memory plan v1.2)
+  // rules v2 (node-hw-rules-v2.1, memory plan v1.2)
   board?: string; observability?: Observability; presence?: { code: string; [k: string]: unknown }[]; dimm_warnings?: number;
   vendor_ue_30d?: number; time_invalid?: number; sel_unparsed?: Record<string, number>; notes?: string[]; quality?: string[]; bmc_dimm_sensors?: string[];
   speed_summary?: { pairs: { rated: string; configured: string; n: number }[]; platform_norm: Record<string, string>; below_rated_n: number; sizes: Record<string, number>; parts?: Record<string, number> };
 };
 type ObsLevel = 'full' | 'limited' | 'blind';
 type Observability = { level: ObsLevel; codes: string[]; platform: string; ce_source: string; ceiling: string; sel_clears_7d?: { time: string; by: string; pre: string; post: string }[] };
-type DimmIssue = { slot: string; sensor?: string; ce_30d: number; ue_30d: number; ue_total: number; ce_total: number; disabled_30d: number; first: string; last: string; mapped: boolean; dmi_slot?: string; sn?: string; part?: string; size?: string; vendor?: string; speed?: string;
+type DimmIssue = { event_slots?: string[]; ue_slots_30d?: Record<string, number>; slot: string; sensor?: string; ce_30d: number; ue_30d: number; ue_total: number; ce_total: number; disabled_30d: number; first: string; last: string; mapped: boolean; dmi_slot?: string; sn?: string; part?: string; size?: string; vendor?: string; speed?: string;
   ce_7d?: number; first_ce?: string; ce_24h_max?: number; ce_days_14d?: number; hits?: string[]; replaced?: { date: string; reason: string; new_sn: string; censored: boolean }; suppressed?: string[]; bmc_health?: string; sources?: string;
-  cfg_speed?: string; rank?: string; via?: string; time_invalid?: number };
+  cfg_speed?: string; rank?: string; via?: string; time_invalid?: number;
+  disabled_state?: 'current' | 'recovered' | 'replaced' | 'unknown'; disabled_days?: { date: string; n: number; slots?: string[] }[] };
 type LedgerEvent = { type: 'memory' | 'disk'; ip: string; host: string; date: string; time: string; kind: string; count?: number; new?: number; slot: string; sn: string; part: string; size: string | number; first_seen: string; mapped: boolean; before?: number | string; after?: number | string;
   new_sn?: string; reason?: string; basis?: string; sn_match?: string; source?: string; by?: string; time_invalid?: boolean };
-type RtEvent = { time: string; ip: string; signal: string; before: string; after: string; detail?: string; by?: string };
+export type RtEvent = { time: string; ip: string; signal: string; before: string; after: string; detail?: string; by?: string };
 type NodeRow = { ip: string; host: string; kind: string; status: string; flags: string[]; followup: string[]; node_exporter?: boolean | null; ipmi?: boolean | null };
 type LevelCount = Record<Level, number>;
-type Fleet = {
+export type Fleet = {
+  normalized?: boolean;
   schema: string; rule_version: string; day: string; previous_day: string | null; collected_at: string | null; generated_at: string;
   coverage: { nodes_total: number; collected: number; by_status: Record<string, number>; by_kind: Record<string, Record<string, number>>; flags: Record<string, number>; followup: Record<string, number>; smart_nodes: number; smart_disks: number; collected_without_smart: number; failed_not_in_vm: number | null; excluded?: number; excluded_by_reason?: Record<string, number> };
   summary: { disk: { total: number; by_level: LevelCount; by_rule: Record<string, number>; by_protocol: Record<string, number>; with_delta_baseline: number; models: [string, number][] }; memory: MemSummary };
   disks: Disk[]; memory: Memory[]; nodes: NodeRow[]; events?: LedgerEvent[]; ledger?: { version: string; mem_new?: number; mem_total?: number; disk_new?: number; kern_new?: number }; excluded_nodes?: { ip: string; kind: string; host: string; reason: string }[];
 };
 
-type MemSummary = { nodes: number; by_level: LevelCount; by_rule: Record<string, number>; dimms: number;
+type MemSummary = { history_nodes?: number; nodes: number; by_level: LevelCount; by_rule: Record<string, number>; dimms: number;
   observability?: Record<ObsLevel, number>; observability_by_code?: Record<string, number>; ce_visible_nodes?: number; ce_visible_dimms?: number; ce_visible_ratio?: number | null;
-  quality?: { dimm_warnings: number; node_warnings: number; new_dimm_warnings: number; new_node_warnings: number; new_dimm_warnings_7d: number; new_node_warnings_7d: number };
+  quality?: { comparable?: boolean; dimm_warnings: number; node_warnings: number; new_dimm_warnings: number; new_node_warnings: number; new_dimm_warnings_7d: number; new_node_warnings_7d: number };
   recon?: { compared: number; ok: number; mismatch: number } | null; platform_matrix?: string };
 
 const rank: Record<Level, number> = { critical: 3, warning: 2, attention: 1, clear: 0 };
 const statusOrder = ['ok', 'partial_timeout', 'ssh_auth_failed', 'ssh_unreachable', 'incomplete_rc255'];
 
-function ruleText(code: string, tx: Tx): string {
+function ruleText(code: string, tx: Tx, disabledNow?: number): string {
+  if (code === 'mem_h2_disabled' && disabledNow === undefined) {
+    return tx('30 天内有禁用记录，在位状态未核实', 'Disable records in 30d, presence unverified');
+  }
   const map: Record<string, [string, string]> = {
     smart_overall_failed: ['SMART 总体判定失败', 'SMART overall failed'], smart_read_error: ['SMART 读取失败', 'SMART unreadable'],
     nvme_critical_warning: ['NVMe 严重告警位', 'NVMe critical warning'], pending_sectors: ['待映射扇区', 'Pending sectors'],
@@ -66,15 +81,28 @@ function ruleText(code: string, tx: Tx): string {
     kernel_edac_mce: ['内核 EDAC 内存错误', 'Kernel EDAC memory errors'], sel_ce_30d: ['30 天内可纠正 ECC', 'Corrected ECC in 30d'],
     sel_ue_history: ['历史不可纠正 ECC（>30 天）', 'Uncorrectable ECC >30d ago'], kernel_mce_logged: ['内核 MCE 记录（未解码）', 'Kernel MCE logged (undecoded)'],
     // node-hw-rules-v2.0 (memory plan v1.2)
-    mem_h1_ue: ['30 天内不可纠正错误（SEL / 厂商日志）', 'Uncorrectable error in 30d (SEL / vendor log)'], mem_h2_disabled: ['30 天内内存条被禁用', 'DIMM disabled in 30d'],
-    mem_h3_bad_page: ['坏页：内核隔离 / 下线内存页', 'Bad pages offlined by the kernel'], mem_h4_ce_storm: ['CE 风暴（单条 24 小时 ≥50 或 7 天 ≥100）', 'CE storm (one DIMM ≥50/24h or ≥100/7d)'],
+    redfish_health_history: ['BMC 历史读数，当前状态未核实', 'Past BMC reading, current state unverified'],
+    edac_mc_cumulative: ['EDAC 累计记录', 'Cumulative EDAC counters'],
+    mem_h1_ue: ['30 天内不可纠正错误（SEL / 厂商日志）', 'Uncorrectable error in 30d (SEL / vendor log)'], mem_h2_disabled: ['内存条当前处于禁用状态', 'DIMM currently disabled'],
+    isolated_pages: ['已隔离坏页', 'Isolated pages'],
+    mem_h18_ce_growth: ['EDAC 新增 CE', 'EDAC CE increased'],
+    mem_h19_sel_ce_repeat: ['SEL 持续出现 CE，EDAC 同时有 CE 记录', 'Recurring SEL CE with EDAC corrections'],
+    mem_h20_ue_growth: ['较昨日新增 UE', 'New UE since yesterday'],
+    mem_h21_page_growth: ['较昨日新增隔离坏页', 'New page isolation since yesterday'],
+    rt_ue_increase: ['监控发现新增 UE', 'New UE detected'],
+    rt_hw_corrupted_up: ['监控发现新增隔离坏页', 'New page isolation detected'],
+    rt_ce_burst_1h: ['一小时内 CE 增加至少 50 次', 'At least 50 new CE in one hour'],
+    rt_sel_reset: ['SEL 清理后 ECC 计数上升', 'ECC count rose after an SEL clear'],
+    rt_dimm_sensor_alarm: ['BMC 内存传感器告警', 'BMC DIMM sensor alarm'],
+    mem_h17_edac_ue: ['采集期间新增 UE', 'New UE during collection'],
+    mem_h3_bad_page: ['采集期间新增隔离坏页', 'Newly isolated pages during collection'], mem_h4_ce_storm: ['CE 风暴（单条 24 小时 ≥50 或 7 天 ≥100）', 'CE storm (one DIMM ≥50/24h or ≥100/7d)'],
     mem_h5_ce_limit: ['CE 记录达上限', 'CE logging limit reached'], mem_h6_ce_persistent: ['CE 持续（14 天内 ≥3 天有 CE）', 'Persistent CE (≥3 days in 14)'],
     mem_h7_channel_multi: ['同通道多条内存有 CE', 'Several DIMMs on one channel with CE'], mem_h8_ce_after_swap: ['换条后新条仍有 CE', 'CE on the replacement DIMM'],
     mem_h9_edac: ['内核 EDAC 内存错误', 'Kernel EDAC memory errors'], mem_h10_ce_rising: ['CE 上升（7 天为前 7 天 2 倍以上）', 'CE rising (7d > 2× previous 7d)'],
     mem_h11_ce: ['30 天内有 CE', 'CE in 30d'], mem_h12_ue_history: ['历史不可纠正错误（>30 天）', 'Uncorrectable error >30d ago'],
     mem_h13_mce_undecoded: ['内核 MCE 记录（未解码）', 'Kernel MCE logged (undecoded)'], mem_h14_platform_ce: ['平台型 CE（同日 ≥8 根、跨两颗 CPU）', 'Platform-wide CE (≥8 DIMMs, both CPUs)'],
     mem_h15_bmc_health: ['BMC 判定内存条异常', 'BMC reports a DIMM unhealthy'], mem_s1_dimm_missing: ['内存条缺失', 'DIMM missing'],
-    mem_s3_capacity_drop: ['总容量下降', 'Memory capacity dropped'], mem_s4_config: ['配置异常（混插 / 降速运行）', 'Configuration (mixed / below rated speed)'],
+    mem_s3_capacity_drop: ['总容量下降', 'Memory capacity dropped'], mem_h16_disabled_recovered: ['30 天内被禁用过，现已恢复在位', 'Disabled in 30d, back in place now'], mem_s4_config: ['配置异常（混插 / 降速运行）', 'Configuration (mixed / below rated speed)'],
   };
   const v = map[code];
   return v ? tx(v[0], v[1]) : code;
@@ -99,10 +127,11 @@ function followText(code: string, tx: Tx): string {
 }
 function obsCodeText(code: string, tx: Tx): string {
   const map: Record<string, [string, string]> = {
-    mem_o1_sel_full: ['SEL 已满', 'SEL full'], mem_o2_platform_no_ce: ['平台不记 CE', 'Platform does not record CE'],
+    mem_o1_sel_full: ['SEL 已满', 'SEL full'], mem_o2_platform_no_ce: ['SEL 未确认可记录 CE', 'SEL CE support unconfirmed'],
     mem_o3_slot_unresolved: ['槽位无法定位到 SN', 'Slot not resolvable to a serial'], mem_o4_bmc_time_invalid: ['BMC 时间无效（按首次看到计）', 'Invalid BMC time (first-seen used)'],
+    mem_o8_inventory_unverified: ['内存条在位状态未核实', 'DIMM presence unverified'],
     mem_o5_sel_unreadable: ['SEL 不可读 / 读取不完整', 'SEL unreadable / incomplete'], mem_o6_sel_cleared: ['近 7 天 SEL 被清', 'SEL cleared in 7d'],
-    mem_o7_redfish_unreadable: ['Redfish 不可读', 'Redfish unreadable'],
+    mem_o7_redfish_unreadable: ['Redfish 读数缺失或过期', 'Redfish missing or stale'],
   };
   const v = map[code];
   return v ? tx(v[0], v[1]) : code;
@@ -110,17 +139,11 @@ function obsCodeText(code: string, tx: Tx): string {
 // Short tag only; the reasons go into the tooltip and the row detail (2026-12-01: the long form was cut off).
 function ObsTag({ o, tx }: { o?: Observability; tx: Tx }) {
   if (!o) return null;
-  const label = { full: tx('可观测：完整', 'Observability: full'), limited: tx('可观测：受限', 'Observability: limited'), blind: tx('可观测：不可见', 'Observability: blind') }[o.level];
-  const why = o.codes.filter(c => c !== 'mem_o4_bmc_time_invalid' && c !== 'mem_o6_sel_cleared').map(c => obsCodeText(c, tx)).join('；');
+  const label = { full: tx('SSH 只读正常', 'SSH reads OK'), limited: tx('SSH 未核实', 'SSH unverified'), blind: tx('SSH 不可用', 'SSH unavailable') }[o.level];
+  const why = o.codes.length ? tx('数据源提示 ', 'Source notes ') + o.codes.map(c => obsCodeText(c, tx)).join('、') : '';
   return <small className={`hf-obs hf-obs-${o.level}`} title={[o.platform, why].filter(Boolean).join(' · ')}>{label}</small>;
 }
-const MEM_RULE_LEVEL: Record<string, Level> = {
-  mem_h1_ue: 'critical', mem_h2_disabled: 'critical', mem_h3_bad_page: 'critical',
-  mem_h4_ce_storm: 'warning', mem_h5_ce_limit: 'warning', mem_h6_ce_persistent: 'warning', mem_h7_channel_multi: 'warning', mem_h8_ce_after_swap: 'warning',
-  mem_h9_edac: 'warning', mem_h14_platform_ce: 'warning', mem_h15_bmc_health: 'warning', mem_s1_dimm_missing: 'warning', mem_s3_capacity_drop: 'warning',
-  mem_h10_ce_rising: 'attention', mem_h11_ce: 'attention', mem_h12_ue_history: 'attention', mem_h13_mce_undecoded: 'attention', mem_s4_config: 'attention',
-};
-const ceSourceText = (s: string, tx: Tx) => ({ sel_inband: tx('带内 SEL 逐条记录 CE', 'in-band SEL logs every CE'), none: tx('平台不记录 CE', 'platform does not log CE'), unproven: tx('未见正例，未证实', 'unproven (no positive example)'), unlisted: tx('未登记平台', 'platform not in matrix') }[s] || s);
+const ceSourceText = (s: string, tx: Tx) => ({ sel_inband: tx('带内 SEL 逐条记录 CE', 'in-band SEL logs every CE'), none: tx('SEL 不记录 CE', 'SEL does not log CE'), unproven: tx('未见正例，未证实', 'unproven (no positive example)'), unlisted: tx('未登记平台', 'platform not in matrix') }[s] || s);
 const mtsNum = (s?: string) => { const m = (s || '').match(/(\d+)\s*(MT\/s|MHz)/); return m ? Number(m[1]) : null; };
 const gbShort = (s?: string) => (s || '').replace(/\s*GB$/i, 'G').replace(/\s*TB$/i, 'T');
 const vendorShort = (s?: string) => (s || '').replace(/\b(Technology|Electronics|Co\.?,?\s*Ltd\.?|Inc\.?|Corporation)\b/gi, '').replace(/\s+/g, ' ').trim();
@@ -175,7 +198,7 @@ function Pager({ total, page, size, setPage }: { total: number; page: number; si
 
 // Drill-down from a statistic: a label plus a row predicate. Memory drills
 // test memory rows, disk drills test disk rows.
-type Drill = { label: string; mem?: (m: Memory) => boolean; disk?: (d: Disk) => boolean };
+type Drill = { label: string; inventory?: boolean; ssh?: ObsLevel; mem?: (m: Memory) => boolean; disk?: (d: Disk) => boolean };
 const byIP = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true });
 const uniqueIPs = (ips: string[]) => [...new Set(ips)].sort(byIP);
 
@@ -212,7 +235,7 @@ function IpListModal({ ips, title, tx, onClose }: { ips: string[]; title: string
 
 export type HardwareKind = 'memory' | 'disk' | 'coverage';
 export default function HardwareHealth({ tx, kind, view }: { tx: Tx; lang?: string; kind: HardwareKind; view?: string }) {
-  const [fleet, setFleet] = useState<Fleet | null>(null);
+  const [snapshot, setSnapshot] = useState<Fleet | null>(null);
   const [days, setDays] = useState<string[]>([]);
   const [day, setDay] = useState('');
   const [error, setError] = useState('');
@@ -221,12 +244,22 @@ export default function HardwareHealth({ tx, kind, view }: { tx: Tx; lang?: stri
   const requestKey = `${day}|${reload}`;
   const [doneKey, setDoneKey] = useState('');
   const loading = doneKey !== requestKey;
+  const latestMemory = kind === 'memory' && view !== 'history' && view !== 'events' && !day;
+  const monitor = useMemorySignals(latestMemory, reload);
+  const fleet = useMemo(() => snapshot && latestMemory && monitor
+    ? withRecentSignals(snapshot, monitor.events) : snapshot, [snapshot, latestMemory, monitor]);
 
   useEffect(() => {
     const controller = new AbortController();
     fetch(`/api/v1/hardware/fleet${day ? `?day=${day}` : ''}`, { signal: controller.signal })
       .then(async response => { const body = await response.json().catch(() => null); if (!response.ok) throw new Error(body?.error?.message || `HTTP ${response.status}`); return body; })
-      .then(body => { if (body?.data?.schema !== 'node-hw-fleet-v1') throw new Error('unsupported snapshot schema'); setFleet(body.data); setDays(body.available_days || []); setError(''); })
+      .then(body => {
+        if (controller.signal.aborted) return;
+        if (body?.data?.schema !== 'node-hw-fleet-v1') throw new Error('unsupported snapshot schema');
+        setSnapshot(memorySnapshot(body.data));
+        setDays(body.available_days || []);
+        setError('');
+      })
       .catch(cause => { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : String(cause)); })
       .finally(() => { if (!controller.signal.aborted) setDoneKey(requestKey); });
     return () => controller.abort();
@@ -237,15 +270,25 @@ export default function HardwareHealth({ tx, kind, view }: { tx: Tx; lang?: stri
     <div className="hf-source">
       <p>{fleet ? tx(`采集 ${fleet.day} · 规则 ${fleet.rule_version}${fleet.previous_day ? ` · 对比 ${fleet.previous_day}` : ''}`, `Collected ${fleet.day} · rules ${fleet.rule_version}${fleet.previous_day ? ` · vs ${fleet.previous_day}` : ''}`) : tx('读取中', 'Loading')}</p>
       <div className="hf-source-actions">
-        {days.length > 1 && <select aria-label={tx('采集日期', 'Collection day')} value={day || fleet?.day || ''} onChange={event => setDay(event.target.value === days[0] ? '' : event.target.value)}>{days.map(value => <option key={value} value={value}>{value}</option>)}</select>}
+        {days.length > 1 && <select aria-label={tx('采集日期', 'Collection day')} value={day || fleet?.day || ''} onChange={event => { setDrill(null); setDay(event.target.value === days[0] ? '' : event.target.value); }}>{days.map(value => <option key={value} value={value}>{value}</option>)}</select>}
         <button className="icon-btn" onClick={() => setReload(value => value + 1)} title={tx('重新读取', 'Reload')} aria-label={tx('重新读取', 'Reload')}>{loading ? <Loader2 size={15} className="spin" /> : <RefreshCw size={15} />}</button>
       </div>
     </div>
+    {latestMemory && monitor && <p className="hf-note">{monitor.incomplete
+      ? tx('近实时数据不完整，请结合日报和事件台账核查。', 'Incomplete live data. Check the snapshot and event ledger.')
+      : tx(`监控更新至 ${monitor.last_run?.slice(0, 19).replace('T', ' ')}（北京时间）`, `Monitoring through ${monitor.last_run?.slice(0, 19).replace('T', ' ')} (UTC+8)`)}</p>}
     {error && <div className="hf-error" role="alert"><AlertTriangle size={16} /><div><b>{tx('未能读取机队硬件快照', 'Fleet hardware snapshot unavailable')}</b><span>{error}</span></div></div>}
-    {fleet && kind !== 'coverage' && <Overview fleet={fleet} tx={tx} kind={kind} drill={drill} setDrill={setDrill} />}
+    {fleet && kind !== 'coverage' && (kind !== 'memory' || view === 'hits' || !view) && <Overview fleet={fleet} tx={tx} kind={kind} drill={drill} setDrill={setDrill} />}
     {!fleet ? <div className="hf-empty">{loading ? <Loader2 size={18} className="spin" /> : tx('暂无数据', 'No data')}</div>
       : kind === 'coverage' ? <CoverageView fleet={fleet} tx={tx} />
-      : drill ? <RiskList key={drill.label} fleet={fleet} tx={tx} kind={kind} drill={drill} clearDrill={() => setDrill(null)} />
+      : kind === 'memory' && view === 'history' ? <MemoryHistory fleet={fleet} tx={tx} />
+      : drill?.inventory && kind === 'memory' && (view === 'hits' || !view) ? <>
+        <div className="hf-drillbar"><span>{tx('在位清单', 'Inventory')} · {drill.label}</span>
+          <button type="button" className="hf-link" onClick={() => setDrill(null)}>{tx('返回当前故障', 'Back to current faults')}</button></div>
+        {drill.ssh && <MissingReads fleet={fleet} level={drill.ssh} />}
+        {drill.ssh !== 'blind' && <MemoryTable key={drill.label} fleet={{ ...fleet, memory: fleet.memory.filter(m => drill.mem?.(m)) }} tx={tx} />}
+      </>
+      : drill && (kind !== 'memory' || view === 'hits' || !view) ? <RiskList key={drill.label} fleet={fleet} tx={tx} kind={kind} drill={drill} clearDrill={() => setDrill(null)} />
       : view === 'events' ? <EventLedger fleet={fleet} tx={tx} kind={kind} />
       : view === 'list' ? (kind === 'disk' ? <DiskTable fleet={fleet} tx={tx} /> : <MemoryTable fleet={fleet} tx={tx} />)
       : <RiskList fleet={fleet} tx={tx} kind={kind} />}
@@ -302,9 +345,8 @@ function Overview({ fleet, tx, kind, drill, setDrill }: { fleet: Fleet; tx: Tx; 
   }
   const ms = fleet.summary.memory;
   const m = ms.by_level;
-  const ue30 = fleet.memory.filter(x => (x.ue_30d || 0) > 0).length;
-  const corrupted = fleet.memory.filter(x => (x.hw_corrupted_kb || 0) > 0).length;
-  const ceNodes = fleet.memory.filter(x => (x.ce_30d || 0) > 0).length;
+  const isolated = fleet.memory.filter(x => (x.hw_corrupted_kb || 0) > 0).length;
+  const isolatedLabel = tx('已隔离坏页节点', 'Nodes with isolated pages');
   const rules = Object.entries(fleet.summary.memory.by_rule).sort((a, b) => b[1] - a[1]);
   const max = Math.max(1, ...rules.map(r => r[1]));
   const obs = ms.observability;
@@ -313,6 +355,7 @@ function Overview({ fleet, tx, kind, drill, setDrill }: { fleet: Fleet; tx: Tx; 
   const obsMax = Math.max(1, ...obsCodes.map(r => r[1]));
   const kpi = (label: string, n: number, tone: string | undefined, test: ((x: Memory) => boolean) | null) => <Kpi key={label} label={label} value={n} tone={n ? tone : undefined} active={on(label)} onClick={test ? () => pick({ label, mem: test }) : undefined} />;
   return <section className="hf-overview hf-overview-mem">
+    <p className="hf-note hf-span">{tx('新增 UE、隔离坏页或确认禁用列为严重。持续 SEL 纠错并有 EDAC 记录、BMC 异常、缺条或容量下降列为警告。新增 CE 至少列为关注。历史日志和未增长的累计读数见「历史故障」。', 'New UEs, newly isolated pages and confirmed disablements are critical. Recurring SEL corrections with EDAC evidence, BMC alarms and inventory losses produce warnings. New CE receives at least attention. See Fault history for older records.')}</p>
     <div className="hf-kpis hf-kpis-strip hf-span">
       {kpi(tx('节点数', 'Nodes'), ms.nodes, undefined, null)}
       {kpi(tx('内存条数', 'DIMMs'), ms.dimms, undefined, null)}
@@ -320,20 +363,19 @@ function Overview({ fleet, tx, kind, drill, setDrill }: { fleet: Fleet; tx: Tx; 
       {kpi(tx('严重', 'Critical'), m.critical, 'critical', x => x.level === 'critical')}
       {kpi(tx('警告', 'Warning'), m.warning, 'warning', x => x.level === 'warning')}
       {kpi(tx('关注', 'Attention'), m.attention, 'attention', x => x.level === 'attention')}
+      {kpi(tx('历史故障节点', 'Nodes with history'), ms.history_nodes ?? 0, undefined, null)}
       <i className="hf-kpi-sep" aria-hidden="true" />
-      {ms.quality && kpi(tx('条级警告', 'DIMM warnings'), ms.quality.dimm_warnings, 'warning', x => (x.dimm_warnings || 0) > 0)}
-      {kpi(tx('30 天 UE 节点', 'UE nodes (30d)'), ue30, 'critical', x => (x.ue_30d || 0) > 0)}
-      {kpi(tx('坏页隔离节点', 'Pages offlined'), corrupted, 'critical', x => (x.hw_corrupted_kb || 0) > 0)}
-      {kpi(tx('30 天 CE 节点', 'CE nodes (30d)'), ceNodes, undefined, x => (x.ce_30d || 0) > 0)}
+      <Kpi label={isolatedLabel} value={isolated} active={on(isolatedLabel)}
+        onClick={() => pick({ label: isolatedLabel, inventory: true, mem: x => (x.hw_corrupted_kb || 0) > 0 })} />
     </div>
     <div className="hf-chart"><h3>{tx('规则命中分布', 'Rule hits')}<small>{tx('按节点计，点击筛选', 'nodes per rule, click to filter')}</small></h3>
-      <div className="hf-hbars">{rules.map(([code, n]) => { const label = ruleText(code, tx); return <button type="button" key={code} title={label} className={on(label) ? 'active' : ''} onClick={() => pick({ label, mem: x => x.hits.includes(code) })}><span>{label}</span><i style={{ width: `${n / max * 100}%` }} /><b>{n}</b></button>; })}{rules.length === 0 && <span className="hf-zero">{tx('无命中', 'No hits')}</span>}</div></div>
-    {obs && <div className="hf-chart"><h3>{tx('可观测性', 'Observability')}<small>{tx(`CE 可见 ${ms.ce_visible_nodes ?? 0} 台（${Math.round((ms.ce_visible_ratio || 0) * 100)}%）· ${ms.ce_visible_dimms ?? 0} 根条`, `CE visible on ${ms.ce_visible_nodes ?? 0} nodes (${Math.round((ms.ce_visible_ratio || 0) * 100)}%) · ${ms.ce_visible_dimms ?? 0} DIMMs`)}</small></h3>
-      <div className="hf-bar hf-obsbar" role="img" aria-label={tx(`完整 ${obs.full}，受限 ${obs.limited}，不可见 ${obs.blind}`, `full ${obs.full}, limited ${obs.limited}, blind ${obs.blind}`)}>{(['full', 'limited', 'blind'] as ObsLevel[]).filter(k => obs[k] > 0).map(k => <span key={k} className={`hf-seg hf-obsseg-${k}`} style={{ flexGrow: obs[k] / obsTotal }} />)}</div>
-      <ul className="hf-legend">{(['full', 'limited', 'blind'] as ObsLevel[]).map(k => { const name = { full: tx('完整', 'Full'), limited: tx('受限', 'Limited'), blind: tx('不可见', 'Blind') }[k]; const lab = tx(`可观测性：${name}`, `Observability: ${name}`); return <li key={k}><button type="button" className={on(lab) ? 'active' : ''} disabled={!obs[k]} onClick={() => pick({ label: lab, mem: x => x.observability?.level === k })}><i className={`hf-obsseg-${k}`} />{name}<b>{obs[k]}</b></button></li>; })}</ul>
-      <p className="hf-obs-hint">{tx('没看见 ≠ 正常：受限平台只能看到不可纠正错误、禁用和坏页。原因分布：', 'Not seen ≠ healthy: limited platforms only show UE, disabled DIMMs and bad pages. Reasons:')}</p>
-      <div className="hf-hbars">{obsCodes.map(([code, n]) => { const label = obsCodeText(code, tx); return <button type="button" key={code} title={label} className={on(label) ? 'active' : ''} onClick={() => pick({ label, mem: x => (x.observability?.codes || []).includes(code) })}><span>{label}</span><i className="hf-bar-muted" style={{ width: `${n / obsMax * 100}%` }} /><b>{n}</b></button>; })}</div></div>}
-    {ms.quality && <p className="hf-note hf-span">{tx(`告警质量：条级警告较上一快照新增 ${ms.quality.new_dimm_warnings}（7 天 ${ms.quality.new_dimm_warnings_7d}，目标每周 ≤5）；节点级警告/严重新增 ${ms.quality.new_node_warnings}（7 天 ${ms.quality.new_node_warnings_7d}，目标每周 ≤10）${ms.recon ? `；BMC 计数对账 ${ms.recon.ok}/${ms.recon.compared} 一致` : ''}${ms.platform_matrix ? ` · 可见性矩阵 ${ms.platform_matrix}` : ''}`, `Alert quality: new DIMM warnings ${ms.quality.new_dimm_warnings} (7d ${ms.quality.new_dimm_warnings_7d}, target ≤5/week); new node warnings ${ms.quality.new_node_warnings} (7d ${ms.quality.new_node_warnings_7d}, target ≤10/week)${ms.recon ? `; BMC counter reconciliation ${ms.recon.ok}/${ms.recon.compared} match` : ''}`)}</p>}
+      <div className="hf-hbars">{rules.map(([code, n]) => { const label = ruleText(code, tx, fleet.memory[0]?.disabled_now); return <button type="button" key={code} title={label} className={on(label) ? 'active' : ''} onClick={() => pick({ label, mem: x => x.hits.includes(code) })}><span>{label}</span><i style={{ width: `${n / max * 100}%` }} /><b>{n}</b></button>; })}{rules.length === 0 && <span className="hf-zero">{tx('无命中', 'No hits')}</span>}</div></div>
+    {obs && <div className="hf-chart"><h3>{tx('SSH 可观测性', 'SSH observability')}<small>{tx('能通过 SSH 执行只读命令即为正常', 'Successful read-only commands confirm SSH access')}</small></h3>
+      <div className="hf-bar hf-obsbar" role="img" aria-label={tx(`正常 ${obs.full}，未核实 ${obs.limited}，不可用 ${obs.blind}`, `OK ${obs.full}, unverified ${obs.limited}, unavailable ${obs.blind}`)}>{(['full', 'limited', 'blind'] as ObsLevel[]).filter(k => obs[k] > 0).map(k => <span key={k} className={`hf-seg hf-obsseg-${k}`} style={{ flexGrow: obs[k] / obsTotal }} />)}</div>
+      <ul className="hf-legend">{(['full', 'limited', 'blind'] as ObsLevel[]).map(k => { const name = { full: tx('正常', 'OK'), limited: tx('未核实', 'Unverified'), blind: tx('不可用', 'Unavailable') }[k]; const lab = tx(`可观测性：${name}`, `Observability: ${name}`); return <li key={k}><button type="button" className={on(lab) ? 'active' : ''} disabled={!obs[k]} onClick={() => pick({ label: lab, inventory: true, ssh: k, mem: x => x.observability?.level === k })}><i className={`hf-obsseg-${k}`} />{name}<b>{obs[k]}</b></button></li>; })}</ul>
+      <p className="hf-obs-hint">{tx(`数据源提示（不影响 SSH 判定）· SEL 可记录 CE 的节点 ${ms.ce_visible_nodes ?? 0} 台`, `Source notes (independent of SSH) · SEL CE support on ${ms.ce_visible_nodes ?? 0} nodes`)}</p>
+      <div className="hf-hbars">{obsCodes.map(([code, n]) => { const label = obsCodeText(code, tx); return <button type="button" key={code} title={label} className={on(label) ? 'active' : ''} onClick={() => pick({ label, inventory: true, mem: x => (x.observability?.codes || []).includes(code) })}><span>{label}</span><i className="hf-bar-muted" style={{ width: `${n / obsMax * 100}%` }} /><b>{n}</b></button>; })}</div></div>}
+    {ms.quality?.comparable && <p className="hf-note hf-span">{tx(`告警质量：条级警告较上一快照新增 ${ms.quality.new_dimm_warnings}（7 天 ${ms.quality.new_dimm_warnings_7d}，目标每周 ≤5）；节点级警告/严重新增 ${ms.quality.new_node_warnings}（7 天 ${ms.quality.new_node_warnings_7d}，目标每周 ≤10）${ms.recon ? `；BMC 计数对账 ${ms.recon.ok}/${ms.recon.compared} 一致` : ''}${ms.platform_matrix ? ` · 可见性矩阵 ${ms.platform_matrix}` : ''}`, `Alert quality: new DIMM warnings ${ms.quality.new_dimm_warnings} (7d ${ms.quality.new_dimm_warnings_7d}, target ≤5/week); new node warnings ${ms.quality.new_node_warnings} (7d ${ms.quality.new_node_warnings_7d}, target ≤10/week)${ms.recon ? `; BMC counter reconciliation ${ms.recon.ok}/${ms.recon.compared} match` : ''}`)}</p>}
   </section>;
 }
 
@@ -356,19 +398,21 @@ function diskEvidence(d: Disk, tx: Tx) {
 // 异常数据 (default view): key numbers only, one line per kind; long / repetitive items (each SEL clear, invalid BMC
 // time, unparsed records) are summarised here and listed in the row detail.
 type Fact = [string, string | number, ('bad' | 'warn' | 'muted')?];
+function edacSnapshot(m: Memory, tx: Tx) {
+  const entries = Object.entries(m.edac_entries || {}).map(([kind, v]) =>
+    `${kind === 'legacy' ? tx('旧记录', 'Legacy') : kind} × ${v.entries} · CE ${v.ce} · UE ${v.ue}`);
+  return [edacText(m.edac_mc, tx), ...entries].join(' / ');
+}
+
 function memAnomaly(m: Memory, tx: Tx): Fact[] {
   const p: Fact[] = [];
-  if (m.ue_30d || m.ue_total) p.push(['UE', m.ue_30d ? tx(`30 天 ${m.ue_30d}${m.ue_total && m.ue_total !== m.ue_30d ? ` · 累计 ${m.ue_total}` : ''}`, `30d ${m.ue_30d}${m.ue_total && m.ue_total !== m.ue_30d ? ` · total ${m.ue_total}` : ''}`) : tx(`历史 ${m.ue_total}${m.ue_last ? `（${m.ue_last}）` : ''}`, `history ${m.ue_total}${m.ue_last ? ` (${m.ue_last})` : ''}`), m.ue_30d ? 'bad' : 'warn']);
-  if (m.vendor_ue_30d) p.push([tx('厂商日志 UE', 'Vendor UE'), m.vendor_ue_30d, 'bad']);
-  if (m.disabled_30d) p.push([tx('条被禁用', 'Disabled'), m.disabled_30d, 'bad']);
-  if (m.hw_corrupted_kb || m.mem_offline) p.push([tx('坏页', 'Bad pages'), [m.hw_corrupted_kb ? `HardwareCorrupted ${m.hw_corrupted_kb} kB` : '', m.mem_offline ? tx(`下线 ${m.mem_offline}`, `offlined ${m.mem_offline}`) : ''].filter(Boolean).join(' · '), 'bad']);
-  if (m.ce_7d || m.ce_30d) p.push(['CE', tx(`7 天 ${m.ce_7d || 0} · 30 天 ${m.ce_30d || 0}`, `7d ${m.ce_7d || 0} · 30d ${m.ce_30d || 0}`), (m.ce_7d || 0) >= 100 ? 'warn' : undefined]);
-  if (m.edac || m.mce) p.push([tx('内核', 'Kernel'), [m.edac ? `EDAC ${m.edac}` : '', m.mce ? `MCE ${m.mce}` : ''].filter(Boolean).join(' · ')]);
-  if (m.bmc_dimm_sensors?.length) p.push([tx('BMC 传感器', 'BMC sensors'), m.bmc_dimm_sensors.join(', '), 'warn']);
+  if (m.disabled_now) p.push([tx('当前禁用', 'Disabled now'), tx(`${m.disabled_now} 根`, `${m.disabled_now} DIMM(s)`), 'bad']);
+  if (m.session_delta?.bad_kb) p.push([tx('新增隔离坏页', 'Newly isolated'), `+${m.session_delta.bad_kb} kB`, 'bad']);
+  if (m.session_delta?.ue) p.push([tx('新增 UE', 'New UE'), `+${m.session_delta.ue}`, 'bad']);
+  p.push([tx('EDAC 累计', 'EDAC totals'), edacSnapshot(m, tx)]);
   for (const pr of m.presence || []) {
     if (pr.code === 'mem_s1_dimm_missing') p.push([tx('在位条数', 'DIMMs present'), tx(`${pr.now}（14 天最多 ${pr.max_14d}）`, `${pr.now} (max 14d ${pr.max_14d})`), 'warn']);
     if (pr.code === 'mem_s3_capacity_drop') p.push([tx('总容量', 'MemTotal'), `${Math.round(Number(pr.now_kb) / 1048576)} / ${Math.round(Number(pr.max_14d_kb) / 1048576)} GB`, 'warn']);
-    if (pr.code === 'mem_s2_replaced') p.push([tx('30 天换条', 'Replaced 30d'), String(pr.n_30d)]);
   }
   const o = m.observability;
   const sel = [o?.codes.includes('mem_o1_sel_full') ? tx('已满', 'full') : '', o?.codes.includes('mem_o5_sel_unreadable') ? tx('读取不完整', 'incomplete read') : '', selClearSummary(o?.sel_clears_7d || [], tx)].filter(Boolean).join(' · ');
@@ -380,10 +424,10 @@ function Facts({ items }: { items: (Fact | [string, string | number])[] }) {
   return <dl className="hf-facts">{items.map(([k, v, tone]) => <div key={k}><dt>{k}</dt><dd className={tone ? `hf-fact-${tone}` : undefined} title={String(v)}>{v}</dd></div>)}</dl>;
 }
 function dimmCount(e: DimmIssue, tx: Tx) {
-  return [e.ue_30d ? tx(`UE ${e.ue_30d}`, `UE ${e.ue_30d}`) : e.ue_total ? tx(`UE ${e.ue_total}（历史）`, `UE ${e.ue_total} (hist.)`) : '', e.disabled_30d ? tx(`禁用 ${e.disabled_30d}`, `disabled ${e.disabled_30d}`) : '',
-    e.ce_30d ? tx(`CE ${e.ce_30d}`, `CE ${e.ce_30d}`) : e.ce_total ? tx(`CE ${e.ce_total}（历史）`, `CE ${e.ce_total} (hist.)`) : ''].filter(Boolean).join(' · ');
+  const ue = e.ue_30d ? tx(`30 天 UE ${e.ue_30d}`, `30d UE ${e.ue_30d}`) : e.ue_total ? tx(`历史 UE ${e.ue_total}`, `Past UE ${e.ue_total}`) : '';
+  const ce = e.ce_30d ? tx(`30 天 CE ${e.ce_30d}`, `30d CE ${e.ce_30d}`) : e.ce_total ? tx(`历史 CE ${e.ce_total}`, `Past CE ${e.ce_total}`) : '';
+  return [ue, disableText(e, tx), ce].filter(Boolean).join(' · ') || tx('历史记录', 'History');
 }
-const dimmSlot = (e: DimmIssue, tx: Tx) => (e.mapped ? e.dmi_slot || e.slot : e.slot || (e.sensor ? tx(`传感器 ${e.sensor}`, `Sensor ${e.sensor}`) : tx('未知槽位', 'Unknown slot')));
 function dimmSpecShort(e: DimmIssue) {
   const sp = mtsNum(e.speed); const cf = mtsNum(e.cfg_speed);
   const speed = sp ? (cf && cf !== sp ? `${sp}→${cf}` : String(sp)) : '';
@@ -391,27 +435,30 @@ function dimmSpecShort(e: DimmIssue) {
 }
 // 问题内存条 (default view): slot + count, then SN (short) · size · speed · vendor · dates. Full SN / part number /
 // BMC slot text / per-DIMM rules are in the row detail.
-function DimmList({ m, tx }: { m: Memory; tx: Tx }) {
+function DimmList({ m, tx, history = false }: { m: Memory; tx: Tx; history?: boolean }) {
   const [all, setAll] = useState(false);
   const issues = m.dimm_issues || [];
-  const s4 = (m.presence || []).some(p => p.code === 'mem_s4_config');
-  if (!issues.length) return <>{s4 && <SpeedCompare m={m} tx={tx} compact />}{!s4 && <p className="hf-nolocate">{m.hw_corrupted_kb || m.mce || m.edac ? tx('内核侧信号，未定位到具体内存条', 'Kernel-side signal; no DIMM named') : tx('未定位到具体内存条', 'No DIMM named')}</p>}</>;
+  const s4 = !history && (m.presence || []).some(p => p.code === 'mem_s4_config');
+  if (history && !issues.length) return <span>—</span>;
+  if (!issues.length) return <>{s4 && <SpeedCompare m={m} tx={tx} compact />}{!s4 && <p className="hf-nolocate">{(m.session_delta?.bad_kb || m.session_delta?.ue) ? tx('内核侧信号，未定位到具体内存条', 'Kernel-side signal; no DIMM named') : tx('未定位到具体内存条', 'No DIMM named')}</p>}</>;
   const LIMIT = 3;
   const shown = all ? issues : issues.slice(0, LIMIT);
   return <div className="hf-parts">{s4 && <SpeedCompare m={m} tx={tx} compact />}{shown.map((e, i) => {
     const spec = dimmSpecShort(e);
-    const full = [e.sn && `SN ${e.sn}`, e.vendor, e.part, e.size, e.speed && `${tx('标称', 'rated')} ${e.speed}`, e.cfg_speed && `${tx('运行', 'configured')} ${e.cfg_speed}`].filter(Boolean).join(' / ');
-    return <div className={`hf-part hf-dimm${e.ue_30d || e.disabled_30d ? ' hot' : ''}`} key={`${e.slot}-${e.sensor}-${e.sn}-${i}`} title={full}>
-      <div className="hf-part-head"><b>{dimmSlot(e, tx)}</b><span className="hf-part-count">{dimmCount(e, tx)}</span></div>
-      {e.mapped ? <div className="hf-part-spec"><span>SN <code>{snShort(e.sn)}</code></span>{spec && <span>{spec}</span>}<span className="hf-part-date">{e.first === e.last ? mmdd(e.last) : `${mmdd(e.first)} → ${mmdd(e.last)}`}</span></div>
-        : <div className="hf-part-spec muted"><span>{(e.sources || '').includes('redfish') ? tx('厂商日志记录，未带 SN', 'Vendor log entry without SN') : e.slot ? tx('BMC 槽位名缺通道，无法对应 SN', 'BMC slot lacks channel; SN unknown') : tx('只有传感器号，无法对应槽位', 'Sensor number only')}</span><span className="hf-part-date">{e.first === e.last ? mmdd(e.last) : `${mmdd(e.first)} → ${mmdd(e.last)}`}</span></div>}
+    const ueSlots = history ? ueLocations(e) : '';
+    const full = [dimmSlot(e, tx), e.sn && `SN ${e.sn}`, e.vendor, e.part, e.size, e.speed && `${tx('标称', 'rated')} ${e.speed}`, e.cfg_speed && `${tx('运行', 'configured')} ${e.cfg_speed}`].filter(Boolean).join(' / ');
+    return <div className={`hf-part hf-dimm${!history && e.disabled_state === 'current' ? ' hot' : ''}`} key={`${e.slot}-${e.sensor}-${e.sn}-${i}`} title={full}>
+      <div className="hf-part-head"><b>{dimmSlot(e, tx)}</b><span className="hf-part-count">{history ? dimmCount(e, tx) : e.disabled_state === 'current' ? tx('当前禁用', 'Disabled now') : tx('BMC 健康异常', 'BMC health alert')}</span></div>
+      {e.mapped ? <div className="hf-part-spec"><span>SN <code>{snShort(e.sn)}</code></span>{spec && <span>{spec}</span>}{history && <span className="hf-part-date">{e.first === e.last ? mmdd(e.last) : `${mmdd(e.first)} → ${mmdd(e.last)}`}</span>}</div>
+        : <div className="hf-part-spec muted"><span>{(e.sources || '').includes('redfish') ? tx('厂商日志记录，未带 SN', 'Vendor log entry without SN') : e.slot ? tx('BMC 槽位名缺通道，无法对应 SN', 'BMC slot lacks channel; SN unknown') : tx('只有传感器号，无法对应槽位', 'Sensor number only')}</span>{history && <span className="hf-part-date">{e.first === e.last ? mmdd(e.last) : `${mmdd(e.first)} → ${mmdd(e.last)}`}</span>}</div>}
+      {ueSlots && <div className="hf-part-spec">{tx('UE 记录槽位', 'UE log slots')} · {ueSlots}</div>}
       {(e.replaced || e.bmc_health) ? <div className="hf-part-tags">{e.bmc_health && <span className="hf-rule">{tx(`BMC 健康 ${e.bmc_health}`, `BMC health ${e.bmc_health}`)}</span>}{e.replaced && <span className="hf-rule">{tx(`已换下 ${e.replaced.date}`, `Replaced ${e.replaced.date}`)}</span>}</div> : null}
     </div>;
   })}{issues.length > LIMIT && <button type="button" className="hf-link hf-more" onClick={() => setAll(v => !v)}>{all ? tx('收起', 'Show less') : tx(`还有 ${issues.length - LIMIT} 根，展开`, `${issues.length - LIMIT} more`)}</button>}</div>;
 }
 
 // Row detail: everything the default view leaves out.
-function MemDetail({ m, tx }: { m: Memory; tx: Tx }) {
+function MemDetail({ m, tx, history = false }: { m: Memory; tx: Tx; history?: boolean }) {
   const o = m.observability;
   const issues = m.dimm_issues || [];
   const suppressed = [...new Set(issues.flatMap(e => e.suppressed || []))];
@@ -422,13 +469,14 @@ function MemDetail({ m, tx }: { m: Memory; tx: Tx }) {
   for (const n of m.notes || []) other.push([tx('备注', 'Note'), n.startsWith('bmc_ecc_sensor_sticky:') ? tx(`BMC 汇总 ECC 传感器常亮：${n.slice(22)}（不定级）`, `sticky BMC ECC sensor: ${n.slice(22)}`) : n]);
   for (const q of m.quality || []) other.push([tx('数据质量', 'Data quality'), q === 'bmc_sensor_mapping_unstable' ? tx('BMC 传感器名称不稳定，不告警', 'BMC sensor mapping unstable, not alerted') : q]);
   return <div className="hf-detail">
-    <section><h4>{tx('判定依据（命中规则）', 'Rule hits')}</h4>
-      {m.hits.length ? <ul className="hf-rulelist">{m.hits.map(h => <li key={h}><LevelTag level={MEM_RULE_LEVEL[h] || 'attention'} tx={tx} /><span>{ruleText(h, tx)}</span><code>{h}</code></li>)}</ul> : <p className="muted">{tx('无', 'None')}</p>}
+    {!history && (m.recent || m.interval_delta || m.fresh_sel_ce || m.session_delta?.ce) && <section><h4>{tx('新增记录', 'New readings')}</h4><SignalEvidence m={m} tx={tx} /></section>}
+    <section><h4>{history ? tx('历史记录', 'History') : tx('判定依据（命中规则）', 'Rule hits')}</h4>
+      {m.hits.length ? <ul className="hf-rulelist">{m.hits.map(h => <li key={h}>{!history && <LevelTag level={memoryRuleLevels[h] || 'attention'} tx={tx} />}<span>{ruleText(h, tx, m.disabled_now)}</span><code>{h}</code></li>)}</ul> : <p className="muted">{tx('无', 'None')}</p>}
       {suppressed.length > 0 && <p className="muted">{tx('已被平台型 CE 抑制的条级规则：', 'DIMM rules suppressed by platform-wide CE: ')}{suppressed.map(h => ruleText(h, tx)).join('、')}</p>}
     </section>
     <section><h4>{tx('可观测性', 'Observability')}</h4>
-      <dl className="hf-facts"><div><dt>{tx('等级', 'Level')}</dt><dd><ObsTag o={o} tx={tx} /></dd></div><div><dt>{tx('平台', 'Platform')}</dt><dd>{o?.platform || m.board || '—'}</dd></div><div><dt>{tx('CE 来源', 'CE source')}</dt><dd>{o ? ceSourceText(o.ce_source, tx) : '—'}</dd></div><div><dt>{tx('能力上限', 'Ceiling')}</dt><dd>{o?.ceiling || '—'}</dd></div>
-        {o && o.codes.length > 0 && <div><dt>{tx('原因', 'Reasons')}</dt><dd>{o.codes.map(c => obsCodeText(c, tx)).join('；')}</dd></div>}</dl>
+      <dl className="hf-facts">{(history || o?.level !== 'full') && <div><dt>{tx('等级', 'Level')}</dt><dd><ObsTag o={o} tx={tx} /></dd></div>}<div><dt>{tx('平台', 'Platform')}</dt><dd>{o?.platform || m.board || '—'}</dd></div><div><dt>{tx('平台 CE 来源', 'Platform CE source')}</dt><dd>{o ? ceSourceText(o.ce_source, tx) : '—'}</dd></div><div><dt>{tx('平台能力上限', 'Platform ceiling')}</dt><dd>{o?.ceiling || '—'}</dd></div>
+        {o && o.codes.length > 0 && <div><dt>{tx('数据源提示', 'Source notes')}</dt><dd>{o.codes.map(c => obsCodeText(c, tx)).join('；')}</dd></div>}</dl>
     </section>
     <section><h4>SEL</h4>
       {clears.length === 0 && !o?.codes.includes('mem_o1_sel_full') ? <p className="muted">{tx('近 7 天未满、未被清', 'Not full, not cleared in 7d')}</p> : <>
@@ -438,9 +486,15 @@ function MemDetail({ m, tx }: { m: Memory; tx: Tx }) {
       </>}
     </section>
     <section><h4>{tx('速率配置', 'Speed configuration')}</h4><SpeedCompare m={m} tx={tx} /></section>
-    {issues.length > 0 && <section className="wide"><h4>{tx(`内存条明细（${issues.length} 根）`, `DIMMs (${issues.length})`)}</h4>
-      <div className="hf-scroll"><table className="hf-mini"><thead><tr><th>{tx('槽位（dmidecode）', 'Slot (dmidecode)')}</th><th>{tx('BMC 记录槽位', 'BMC slot text')}</th><th>SN</th><th>{tx('厂商 / 型号', 'Vendor / part')}</th><th>{tx('容量', 'Size')}</th><th>{tx('标称 → 运行', 'Rated → configured')}</th><th className="num">CE 7d / 30d / {tx('累计', 'total')}</th><th className="num">UE</th><th>{tx('首次 → 最近', 'First → last')}</th><th>{tx('条级规则', 'DIMM rules')}</th></tr></thead>
-        <tbody>{issues.map((e, i) => <tr key={`${e.sn}-${e.slot}-${i}`}><td><b>{e.mapped ? e.dmi_slot : '—'}</b></td><td>{e.slot || e.sensor || '—'}</td><td><code>{e.sn || '—'}</code></td><td>{[e.vendor, e.part].filter(Boolean).join(' / ') || '—'}</td><td>{e.size || '—'}</td><td>{e.speed || '—'}{e.cfg_speed && e.cfg_speed !== e.speed ? ` → ${e.cfg_speed}` : ''}</td><td className="num">{e.ce_7d || 0} / {e.ce_30d} / {e.ce_total}</td><td className="num">{e.ue_30d || e.ue_total ? `${e.ue_30d} / ${e.ue_total}` : '—'}</td><td>{e.first} → {e.last}</td><td>{[...(e.hits || []).map(h => ruleText(h, tx)), e.replaced ? tx(`已换下 ${e.replaced.date}${e.replaced.censored ? '（删失）' : ''}`, `replaced ${e.replaced.date}`) : ''].filter(Boolean).join('、') || '—'}</td></tr>)}</tbody></table></div>
+    {history && issues.some(e => e.disabled_days?.length) && <section className="wide"><h4>{tx('内存条状态历史（禁用记录）', 'DIMM state history (disable records)')}</h4>
+      <table className="hf-mini"><thead><tr><th>{tx('采集时槽位', 'Snapshot slot')}</th><th>SN</th><th>{tx('被禁用（BMC SEL / 厂商日志）', 'Disabled (BMC SEL / vendor log)')}</th><th>{tx('采集时', 'At collection')}</th></tr></thead>
+        <tbody>{issues.filter(e => e.disabled_days?.length).map((e, i) => <tr key={`${e.sn}-${e.slot}-${i}`}><td><b>{dimmSlot(e, tx)}</b></td><td><code>{e.sn || '—'}</code></td>
+          <td>{(e.disabled_days || []).map(d => [tx(`${mmdd(d.date)}（${d.n} 条）`, `${mmdd(d.date)} (${d.n})`), ...(d.slots || [])].join(' ')).join(' → ')}</td>
+          <td className={e.disabled_state === 'current' ? 'hf-fact-bad' : undefined}>{e.disabled_state === 'current' ? tx('仍未在位（dmidecode 看不到）', 'still out (not in dmidecode)') : e.disabled_state === 'replaced' ? tx('已换下', 'replaced') : e.disabled_state === 'recovered' ? tx('已恢复在位', 'present again') : tx('未核实', 'unverified')}</td></tr>)}</tbody></table>
+    </section>}
+    {history && issues.length > 0 && <section className="wide"><h4>{tx(`内存条明细（${issues.length} 根）`, `DIMMs (${issues.length})`)}</h4>
+      <div className="hf-scroll"><table className="hf-mini"><thead><tr><th>{tx('采集时槽位', 'Slot at collection')}</th><th>{tx('BMC 记录槽位', 'BMC slot text')}</th><th>SN</th><th>{tx('厂商 / 型号', 'Vendor / part')}</th><th>{tx('容量', 'Size')}</th><th>{tx('标称 → 运行', 'Rated → configured')}</th><th className="num">CE 7d / 30d / {tx('累计', 'total')}</th><th className="num">{tx('历史 UE 30 天 / 累计', 'Past UE 30d / total')}</th><th>{tx('首次 → 最近', 'First → last')}</th><th>{tx('条级规则', 'DIMM rules')}</th></tr></thead>
+        <tbody>{issues.map((e, i) => <tr key={`${e.sn}-${e.slot}-${i}`}><td><b>{e.event_slots && e.dmi_slot || '—'}</b></td><td>{e.event_slots?.join(' · ') || e.slot || e.sensor || '—'}</td><td><code>{e.sn || '—'}</code></td><td>{[e.vendor, e.part].filter(Boolean).join(' / ') || '—'}</td><td>{e.size || '—'}</td><td>{e.speed || '—'}{e.cfg_speed && e.cfg_speed !== e.speed ? ` → ${e.cfg_speed}` : ''}</td><td className="num">{e.ce_7d || 0} / {e.ce_30d} / {e.ce_total}</td><td className="num">{e.ue_30d || e.ue_total ? `${e.ue_30d} / ${e.ue_total}` : '—'}</td><td>{e.first} → {e.last}</td><td>{[...(e.hits || []).map(h => ruleText(h, tx)), e.replaced ? tx(`已换下 ${e.replaced.date}${e.replaced.censored ? '（删失）' : ''}`, `replaced ${e.replaced.date}`) : ''].filter(Boolean).join('、') || '—'}</td></tr>)}</tbody></table></div>
     </section>}
     {other.length > 0 && <section className="wide"><h4>{tx('其他', 'Other')}</h4><dl className="hf-facts">{other.map(([k, v], i) => <div key={`${k}-${i}`}><dt>{k}</dt><dd>{v}</dd></div>)}</dl></section>}
   </div>;
@@ -457,30 +511,125 @@ function RiskList({ fleet, tx, kind, drill, clearDrill }: { fleet: Fleet; tx: Tx
   const [level, setLevel] = useState('');
   const [q, setQ] = useState('');
   const needle = q.trim().toLowerCase();
-  const mem = useMemo(() => fleet.memory.filter(m => (drill?.mem ? drill.mem(m) : m.level !== 'clear') && (!level || m.level === level) && (!needle || [m.ip, m.host, ...(m.dimm_issues || []).map(e => `${e.slot} ${e.sn || ''}`)].some(v => v.toLowerCase().includes(needle))))
-    .sort((a, b) => rank[b.level] - rank[a.level] || a.ip.localeCompare(b.ip, undefined, { numeric: true })), [fleet, level, needle, drill]);
+  const mem = useMemo(() => fleet.memory.filter(m => matchesMemoryIssue(m, level, needle) && (!drill?.mem || drill.mem(m)))
+    .sort((a, b) => rank[b.level] - rank[a.level] || signalPriority(b) - signalPriority(a) || byIP(a.ip, b.ip)), [fleet, level, needle, drill]);
   const disks = useMemo(() => fleet.disks.filter(d => (drill?.disk ? drill.disk(d) : d.level !== 'clear') && (!level || d.level === level) && (!needle || [d.ip, d.host, d.serial, d.model].some(v => v.toLowerCase().includes(needle))))
     .sort((a, b) => rank[b.level] - rank[a.level] || a.ip.localeCompare(b.ip, undefined, { numeric: true })), [fleet, level, needle, drill]);
   const n = kind === 'disk' ? disks.length : mem.length;
   const ips = kind === 'disk' ? disks.map(d => d.ip) : mem.map(m => m.ip);
   const [open, setOpen] = useState<Set<string>>(() => new Set());
   const toggle = (ip: string) => setOpen(prev => { const next = new Set(prev); if (next.has(ip)) next.delete(ip); else next.add(ip); return next; });
-  const title = drill ? drill.label : kind === 'disk' ? tx('规则命中磁盘', 'Disks with rule hits') : tx('规则命中节点', 'Nodes with rule hits');
+  const title = drill ? drill.label : kind === 'disk' ? tx('规则命中磁盘', 'Disks with rule hits') : tx('当前故障', 'Current faults');
   return <section className="hf-panel">
     {drill && <div className="hf-drillbar"><span>{tx('筛选', 'Filter')}<b>{drill.label}</b>{kind === 'disk' ? tx(`${n} 块盘 / ${uniqueIPs(ips).length} 节点`, `${n} disks / ${uniqueIPs(ips).length} nodes`) : tx(`${n} 节点`, `${n} nodes`)}</span><button type="button" className="hf-link" onClick={clearDrill}><X size={13} />{tx('清除筛选', 'Clear filter')}</button></div>}
-    <div className="hf-toolbar"><label className="hf-search"><Search size={14} /><input value={q} onChange={e => setQ(e.target.value)} placeholder={kind === 'disk' ? tx('节点、型号、SN', 'Node, model, SN') : tx('节点、槽位、SN', 'Node, slot, SN')} /></label><select value={level} onChange={e => setLevel(e.target.value)} aria-label={tx('等级', 'Level')}><option value="">{tx('全部等级', 'All levels')}</option><option value="critical">{tx('严重', 'Critical')}</option><option value="warning">{tx('警告', 'Warning')}</option><option value="attention">{tx('关注', 'Attention')}</option></select><span>{tx(`${n} 项`, `${n} items`)}</span><IpListButton ips={ips} title={title} tx={tx} /></div>
-    {n === 0 ? <div className="hf-empty"><ShieldAlert size={20} />{tx('没有命中规则的项', 'No rule hits')}</div> :
+    <div className="hf-toolbar">{kind === 'memory' && <b>{title}</b>}<label className="hf-search"><Search size={14} /><input value={q} onChange={e => setQ(e.target.value)} placeholder={kind === 'disk' ? tx('节点、型号、SN', 'Node, model, SN') : tx('节点、槽位、SN', 'Node, slot, SN')} /></label><select value={level} onChange={e => setLevel(e.target.value)} aria-label={tx('等级', 'Level')}><option value="">{tx('全部等级', 'All levels')}</option><option value="critical">{tx('严重', 'Critical')}</option><option value="warning">{tx('警告', 'Warning')}</option><option value="attention">{tx('关注', 'Attention')}</option></select><span>{tx(`${n} 项`, `${n} items`)}</span><IpListButton ips={ips} title={title} tx={tx} /></div>
+    {n === 0 ? <div className="hf-empty"><ShieldAlert size={20} />{kind === 'memory' ? tx('没有匹配的当前故障', 'No matching current faults') : tx('没有命中规则的项', 'No rule hits')}</div> :
     <div className="hf-scroll">{kind === 'disk' ? <table className="hf-table hf-hits"><colgroup><col style={{ width: 72 }} /><col style={{ width: 190 }} /><col style={{ width: 210 }} /><col /><col style={{ width: 280 }} /></colgroup>
       <thead><tr><th>{tx('等级', 'Level')}</th><th>{tx('节点', 'Node')}</th><th>{tx('命中规则', 'Rule hits')}</th><th>{tx('问题硬盘（槽位 / SN / 型号与容量）', 'Disk (slot / SN / model & size)')}</th><th>{tx('异常数据', 'Abnormal data')}</th></tr></thead>
       <tbody>{disks.map(d => <tr key={`${d.ip}-${d.serial}-${d.dev}`}><td><LevelTag level={d.level} tx={tx} /></td><td><b>{d.ip}</b><small>{d.host}</small></td><td>{d.hits.map(h => <span key={h} className="hf-rule">{ruleText(h, tx)}</span>)}</td><td><DiskPart d={d} tx={tx} /></td><td><Facts items={diskEvidence(d, tx)} /></td></tr>)}</tbody></table>
       : <table className="hf-table hf-hits hf-memhits"><colgroup><col style={{ width: 76 }} /><col style={{ width: 200 }} /><col /><col style={{ width: 340 }} /></colgroup>
-      <thead><tr><th>{tx('等级', 'Level')}</th><th>{tx('节点', 'Node')}</th><th>{tx('问题内存条（槽位 / SN / 规格）', 'DIMM (slot / SN / spec)')}</th><th>{tx('异常数据', 'Abnormal data')}</th></tr></thead>
+      <thead><tr><th>{tx('等级', 'Level')}</th><th>{tx('节点', 'Node')}</th><th>{tx('判定依据与涉及内存条', 'Evidence and DIMMs')}</th><th>{tx('日报采集读数', 'Snapshot readings')}</th></tr></thead>
       <tbody>{mem.map(m => { const isOpen = open.has(m.ip); return <Fragment key={m.ip}>
-        <tr className={isOpen ? 'hf-open' : undefined}><td><span title={m.hits.map(h => ruleText(h, tx)).join('\n')}><LevelTag level={m.level} tx={tx} /></span></td>
-          <td><b>{m.ip}</b><small>{m.host}</small><small>{tx(`${m.dimms} 根 · ${m.mem_gb} GB`, `${m.dimms} DIMMs · ${m.mem_gb} GB`)}</small><ObsTag o={m.observability} tx={tx} /><button type="button" className="hf-link hf-detail-btn" aria-expanded={isOpen} onClick={() => toggle(m.ip)}>{isOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}{isOpen ? tx('收起详情', 'Hide detail') : tx('详情', 'Detail')}</button></td>
-          <td><DimmList m={m} tx={tx} /></td><td><Facts items={memAnomaly(m, tx)} /></td></tr>
+        <tr className={isOpen ? 'hf-open' : undefined}><td>
+          <LevelTag level={m.level} tx={tx} />
+        </td>
+          <td><b>{m.ip}</b><small>{m.host}</small>{m.hostname && m.hostname !== m.host && <small>{m.hostname}</small>}<small>{tx(`${m.dimms} 根 · ${m.mem_gb} GB`, `${m.dimms} DIMMs · ${m.mem_gb} GB`)}</small>{m.observability?.level !== 'full' && <ObsTag o={m.observability} tx={tx} />}<button type="button" className="hf-link hf-detail-btn" aria-expanded={isOpen} onClick={() => toggle(m.ip)}>{isOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}{isOpen ? tx('收起详情', 'Hide detail') : tx('详情', 'Detail')}</button></td>
+          <td>{m.hits.map(h => <div key={h}>{ruleText(h, tx, m.disabled_now)}</div>)}
+            {!!m.dimm_issues?.length && <DimmList m={m} tx={tx} />}
+            <SignalEvidence m={m} tx={tx} /></td><td><Facts items={memAnomaly(m, tx)} /></td></tr>
         {isOpen && <tr className="hf-detail-row"><td colSpan={4}><MemDetail m={m} tx={tx} /></td></tr>}
       </Fragment>; })}</tbody></table>}</div>}
+  </section>;
+}
+
+function MissingReads({ fleet, level }: { fleet: Fleet; level: ObsLevel }) {
+  if (level === 'full') return null;
+  const missing = fleet.nodes.filter(n => n.status !== 'ok' && !n.status.startsWith('partial') &&
+    (n.status === 'missing' ? 'limited' : 'blind') === level);
+  return missing.length ? <section className="hf-panel">{missing.map(n =>
+    <p key={n.ip} className="hf-note">{n.ip} · {n.host} · {n.status}</p>)}</section> : null;
+}
+
+function signalPriority(m: Memory) {
+  return m.recent?.some(e => e.signal === 'ue_increase' || e.signal === 'hw_corrupted_up') ? 1 : 0;
+}
+
+function signalText(e: RtEvent, tx: Tx) {
+  if (e.signal === 'hw_corrupted_up') return tx('隔离坏页', 'Isolated pages') + ` ${Number(e.before) / 1024} → ${Number(e.after) / 1024} kB`;
+  if (e.signal === 'dimm_sensor_alarm') return tx('BMC 传感器异常', 'BMC sensor alarm') + ' ' + (e.detail || '');
+  return `${e.signal === 'ue_increase' ? 'UE' : 'CE'} · SEL ${e.before} → ${e.after}`;
+}
+
+function SignalEvidence({ m, tx }: { m: Memory; tx: Tx }) {
+  const d = m.interval_delta;
+  return <>
+    {m.recent?.map((e, i) => <div key={i}>{e.time.slice(11)} · {signalText(e, tx)}</div>)}
+    {m.hits.includes('rt_sel_reset') && <small>{tx('统计时段内 SEL 已清理，请核实计数变化。', 'SEL was cleared during this interval. Verify the counter change.')}</small>}
+    {!!m.fresh_sel_ce && <div>{tx(`近 24 小时新增 SEL 纠错 ${m.fresh_sel_ce} 次`, `${m.fresh_sel_ce} new SEL corrections in 24h`)}</div>}
+    {m.bmc_dimm_sensors?.length ? <div>{m.bmc_dimm_sensors.join(', ')}</div> : null}
+    {m.redfish_at && m.hits.includes('mem_h15_bmc_health') && <small>Redfish · {m.redfish_at}</small>}
+    {!!m.session_delta?.ce && <div>{tx('采集期间', 'During collection')} CE +{m.session_delta.ce}</div>}
+    {d && <div>{tx('较昨日采集', 'Since yesterday')} {[d.ce && `CE +${d.ce}`, d.ue && `UE +${d.ue}`,
+      d.bad_kb && tx(`隔离坏页 +${d.bad_kb} kB`, `Isolated +${d.bad_kb} kB`)].filter(Boolean).join(' · ')}</div>}
+  </>;
+}
+
+function historyFacts(m: Memory, tx: Tx): Fact[] {
+  const facts: Fact[] = [];
+  for (const [i, r] of (m.history?.redfish || []).entries()) {
+    facts.push([`Redfish #${i + 1}`, [r.time, r.slot, r.sn, r.health].filter(Boolean).join(' · ')]);
+  }
+  if (m.ue_total) facts.push(['UE', tx(`30 天 ${m.ue_30d || 0} · 累计 ${m.ue_total}`, `30d ${m.ue_30d || 0} · total ${m.ue_total}`)]);
+  if (m.ue_last) facts.push([tx('最近 UE', 'Last UE'), m.ue_last]);
+  if (m.ce_total || m.ce_30d) facts.push(['CE', tx(`30 天 ${m.ce_30d || 0} · 累计 ${m.ce_total ?? '—'}`, `30d ${m.ce_30d || 0} · total ${m.ce_total ?? '—'}`)]);
+  if (m.ce_last) facts.push([tx('最近 CE', 'Last CE'), m.ce_last]);
+  if (m.disabled_30d) facts.push([tx('30 天禁用记录', 'Disable records (30d)'), m.disabled_30d]);
+  if (m.limit_30d) facts.push([tx('CE 达上限', 'CE limit'), m.limit_30d]);
+  if (m.edac || m.mce || m.mem_offline) facts.push([tx('内核日志', 'Kernel log'), `EDAC ${m.edac} · MCE ${m.mce} · ${tx('下线', 'offline')} ${m.mem_offline}`]);
+  if (m.hw_corrupted_kb) facts.push([tx('已隔离坏页', 'Isolated pages'), `${m.hw_corrupted_kb} kB`]);
+  facts.push([tx('EDAC 累计', 'EDAC totals'), edacSnapshot(m, tx)]);
+  return facts;
+}
+
+function MemoryHistory({ fleet, tx }: { fleet: Fleet; tx: Tx }) {
+  const [q, setQ] = useState('');
+  const [filter, setFilter] = useState('');
+  const [open, setOpen] = useState('');
+  const needle = q.trim().toLowerCase();
+  const rows = fleet.memory.filter(hasHistory).filter(m => {
+    const issues = m.history?.dimm_issues || [];
+    const counters = [m.edac_mc, ...Object.values(m.edac_entries || {})];
+    if (filter === 'ue' && !m.ue_total && !counters.some(c => c?.ue)) return false;
+    if (filter === 'ce' && !m.ce_total && !m.ce_30d && !counters.some(c => c?.ce)) return false;
+    if (filter === 'disabled' && !m.disabled_30d && !issues.some(e => e.disabled_days?.length)) return false;
+    if (filter === 'bmc' && !m.history?.hits.includes('redfish_health_history')) return false;
+    if (filter === 'kernel' && !(m.edac || m.mce || m.mem_offline || m.hw_corrupted_kb || m.history?.hits.includes('edac_mc_cumulative'))) return false;
+    return !needle || [m.ip, m.host, m.hostname, ...(m.history?.redfish || []).flatMap(r => [r.sn, r.slot]), ...issues.flatMap(e => [e.slot, e.dmi_slot, e.sn, ...(e.event_slots || [])])]
+      .some(v => v?.toLowerCase().includes(needle));
+  }).sort((a, b) => (b.ue_last || '').localeCompare(a.ue_last || '') || (b.ce_last || '').localeCompare(a.ce_last || ''));
+  return <section className="hf-panel">
+    <p className="hf-note">{tx('这里保留历史事件和累计读数。节点是否仍有故障，请查看「当前故障」。换槽期间，事件槽位对应的序列号需结合当时的清单核实。', 'Logs and cumulative counters are retained here. Check Current faults for active issues. For moved DIMMs, verify serials against the inventory at the time of the event.')}</p>
+    <div className="hf-toolbar">
+      <label className="hf-search"><Search size={14} /><input value={q} onChange={e => setQ(e.target.value)} placeholder={tx('节点、槽位、SN', 'Node, slot, SN')} /></label>
+      <select value={filter} onChange={e => setFilter(e.target.value)} aria-label={tx('记录类型', 'Record type')}>
+        <option value="">{tx('全部记录', 'All records')}</option><option value="ue">UE</option><option value="ce">CE</option>
+        <option value="disabled">{tx('禁用记录', 'Disable records')}</option><option value="bmc">BMC</option><option value="kernel">{tx('内核与控制器', 'Kernel and controllers')}</option>
+      </select><span>{tx(`${rows.length} 台`, `${rows.length} nodes`)}</span>
+    </div>
+    {!rows.length ? <div className="hf-empty">{tx('没有匹配的历史故障', 'No matching history')}</div> :
+      <div className="hf-scroll"><table className="hf-table hf-hits hf-memhits"><colgroup><col style={{ width: 235 }} /><col /><col style={{ width: 325 }} /></colgroup>
+        <thead><tr><th>{tx('节点', 'Node')}</th><th>{tx('内存条与事件槽位', 'DIMMs and recorded slots')}</th><th>{tx('历史记录', 'History')}</th></tr></thead>
+        <tbody>{rows.map(m => {
+          const expanded = open === m.ip;
+          const past = { ...m, ...m.history };
+          return <Fragment key={m.ip}><tr>
+            <td><b>{m.ip}</b><small>{m.host}</small>{m.hostname && m.hostname !== m.host && <small>{m.hostname}</small>}
+              <button type="button" className="hf-link hf-detail-btn" aria-expanded={expanded} onClick={() => setOpen(expanded ? '' : m.ip)}>{expanded ? tx('收起详情', 'Hide detail') : tx('详情', 'Detail')}</button>
+            </td>
+            <td><DimmList m={past} tx={tx} history /></td><td><Facts items={historyFacts(m, tx)} /></td>
+          </tr>{expanded && <tr className="hf-detail-row"><td colSpan={3}><MemDetail m={past} tx={tx} history /></td></tr>}</Fragment>;
+        })}</tbody>
+      </table></div>}
   </section>;
 }
 
@@ -512,7 +661,7 @@ function EventLedger({ fleet, tx, kind }: { fleet: Fleet; tx: Tx; kind: 'memory'
       <thead><tr><th>{tx('发生日期', 'Date')}</th><th>{tx('类型', 'Type')}</th><th>{tx('节点', 'Node')}</th><th>{kind === 'memory' ? tx('内存条（槽位 / SN / 规格）', 'DIMM (slot / SN / spec)') : tx('硬盘（槽位 / SN / 型号）', 'Disk (slot / SN / model)')}</th><th className="num">{kind === 'memory' ? tx('次数', 'Count') : tx('计数变化', 'Counter')}</th><th>{tx('首次看到', 'First seen')}</th></tr></thead>
       <tbody>{rows.map((e, i) => { const kt = kindText[e.kind]; return <tr key={`${e.ip}-${e.sn}-${e.kind}-${e.date}-${i}`}>
         <td><b>{e.date}</b>{e.time && <small>{e.time}</small>}</td>
-        <td>{kt ? <LevelTag level={kt[2]} tx={tx} /> : null}<small>{kt ? tx(kt[0], kt[1]) : e.kind}</small></td>
+        <td>{kt && kind === 'disk' ? <LevelTag level={kt[2]} tx={tx} /> : null}<small>{kt ? tx(kt[0], kt[1]) : e.kind}</small></td>
         <td><b>{e.ip}</b><small>{e.host}</small></td>
         <td>{e.kind === 'replaced' ? <div className="hf-ledger-part"><b>{e.slot || '—'}</b><span>SN <code>{e.sn}</code> → <code>{e.new_sn || '?'}</code></span><span>{[e.source, e.reason && tx(`原因 ${e.reason}`, `reason ${e.reason}`), e.basis && tx(`依据 ${e.basis}`, `basis ${e.basis}`), e.sn_match && e.sn_match !== 'unknown' && tx(`SN 核对 ${e.sn_match}`, `SN match ${e.sn_match}`)].filter(Boolean).join(' · ')}</span></div>
           : e.kind === 'sel_clear' ? <div className="hf-ledger-part"><b>{e.by === 'atlas' ? tx('Atlas 轮转', 'Atlas rotation') : tx('外部清空', 'Cleared externally')}</b><span className="muted">{tx(`来源 ${e.source}`, `seen via ${e.source}`)}</span></div>
@@ -580,14 +729,14 @@ function MemoryTable({ fleet, tx }: { fleet: Fleet; tx: Tx }) {
   const size = 50;
   const rows = useMemo(() => {
     const needle = q.trim().toLowerCase();
-    return fleet.memory.filter(m => (!level || m.level === level) && (!needle || [m.ip, m.host].some(v => v.toLowerCase().includes(needle))))
-      .sort((a, b) => rank[b.level] - rank[a.level] || (b.ce_30d || 0) - (a.ce_30d || 0) || a.ip.localeCompare(b.ip, undefined, { numeric: true }));
+    return fleet.memory.filter(m => (!level || m.level === level) && (!needle || [m.ip, m.host, m.hostname || ''].some(v => v.toLowerCase().includes(needle))))
+      .sort((a, b) => rank[b.level] - rank[a.level] || a.ip.localeCompare(b.ip, undefined, { numeric: true }));
   }, [fleet, q, level]);
   const visible = rows.slice(page * size, (page + 1) * size);
   return <section className="hf-panel">
-    <div className="hf-toolbar"><label className="hf-search"><Search size={14} /><input value={q} onChange={e => { setQ(e.target.value); setPage(0); }} placeholder={tx('节点 IP 或主机名', 'Node IP or hostname')} /></label><select value={level} onChange={e => { setLevel(e.target.value); setPage(0); }} aria-label={tx('等级', 'Level')}><option value="">{tx('全部等级', 'All levels')}</option><option value="critical">{tx('严重', 'Critical')}</option><option value="warning">{tx('警告', 'Warning')}</option><option value="attention">{tx('关注', 'Attention')}</option><option value="clear">{tx('未命中', 'Clear')}</option></select><IpListButton ips={rows.map(m => m.ip)} title={tx('全部节点（当前筛选）', 'All nodes (current filter)')} tx={tx} /></div>
-    <div className="hf-scroll"><table className="hf-table"><thead><tr><th>{tx('等级', 'Level')}</th><th>{tx('节点', 'Node')}</th><th className="num">{tx('内存', 'Memory')}</th><th className="num">{tx('CE 7 天', 'CE 7d')}</th><th className="num">{tx('CE 30 天', 'CE 30d')}</th><th className="num">{tx('UE 30 天 / 累计', 'UE 30d / total')}</th><th className="num">HardwareCorrupted</th><th className="num">{tx('内核 EDAC / MCE', 'Kernel EDAC / MCE')}</th><th>{tx('涉及槽位', 'Slots named')}</th><th>{tx('可观测性', 'Observability')}</th></tr></thead>
-      <tbody>{visible.map(m => <tr key={m.ip}><td><LevelTag level={m.level} tx={tx} />{m.hits.map(h => <small key={h}>{ruleText(h, tx)}</small>)}</td><td><b>{m.ip}</b><small>{m.host}</small></td><td className="num">{m.dimms ? `${m.dimms} × · ${m.mem_gb} GB` : '—'}</td><td className="num">{fmt(m.ce_7d ?? 0)}</td><td className="num">{fmt(m.ce_30d ?? 0)}</td><td className="num">{m.ue_30d || 0} / {m.ue_total || 0}{m.ue_last && <small>{m.ue_last}</small>}</td><td className="num">{m.hw_corrupted_kb === null ? '—' : `${m.hw_corrupted_kb} kB`}</td><td className="num">{m.edac} / {m.mce}{m.mem_offline ? <small>offline {m.mem_offline}</small> : null}</td><td>{m.dimm_issues?.length ? m.dimm_issues.slice(0, 3).map((e, i) => <small key={i}>{e.mapped ? `${e.dmi_slot} · SN ${e.sn}` : e.slot || e.sensor}</small>) : '—'}</td><td><ObsTag o={m.observability} tx={tx} /></td></tr>)}</tbody></table></div>
+    <div className="hf-toolbar"><label className="hf-search"><Search size={14} /><input value={q} onChange={e => { setQ(e.target.value); setPage(0); }} placeholder={tx('节点 IP 或主机名', 'Node IP or hostname')} /></label><select value={level} onChange={e => { setLevel(e.target.value); setPage(0); }} aria-label={tx('等级', 'Level')}><option value="">{tx('全部等级', 'All levels')}</option><option value="critical">{tx('严重', 'Critical')}</option><option value="warning">{tx('警告', 'Warning')}</option><option value="clear">{tx('未命中', 'Clear')}</option></select><IpListButton ips={rows.map(m => m.ip)} title={tx('全部节点（当前筛选）', 'All nodes (current filter)')} tx={tx} /></div>
+    <div className="hf-scroll"><table className="hf-table"><thead><tr><th>{tx('等级', 'Level')}</th><th>{tx('节点', 'Node')}</th><th className="num">{tx('内存', 'Memory')}</th><th className="num">{tx('历史 CE 7 天', 'Past CE 7d')}</th><th className="num">{tx('历史 CE 30 天', 'Past CE 30d')}</th><th className="num">{tx('历史 UE 30 天 / 累计', 'Past UE 30d / total')}</th><th className="num">{tx('已隔离坏页', 'Isolated pages')}</th><th className="num">{tx('内核日志 EDAC / MCE', 'Kernel log EDAC / MCE')}</th><th>{tx('涉及槽位', 'Slots named')}</th><th>{tx('可观测性', 'Observability')}</th></tr></thead>
+      <tbody>{visible.map(m => <tr key={m.ip}><td><LevelTag level={m.level} tx={tx} />{m.hits.map(h => <small key={h}>{ruleText(h, tx, m.disabled_now)}</small>)}</td><td><b>{m.ip}</b><small>{m.host}</small>{m.hostname && m.hostname !== m.host && <small>{m.hostname}</small>}</td><td className="num">{m.dimms ? `${m.dimms} × · ${m.mem_gb} GB` : '—'}{m.presence?.some(p => p.code === 'mem_s4_config') && <SpeedCompare m={m} tx={tx} compact />}</td><td className="num">{fmt(m.ce_7d ?? 0)}</td><td className="num">{fmt(m.ce_30d ?? 0)}</td><td className="num">{m.ue_30d || 0} / {m.ue_total || 0}{m.ue_last && <small>{m.ue_last}</small>}</td><td className="num">{m.hw_corrupted_kb === null ? '—' : `${m.hw_corrupted_kb} kB`}</td><td className="num">{m.edac} / {m.mce}<small>EDAC · {edacSnapshot(m, tx)}</small>{m.mem_offline ? <small>offline {m.mem_offline}</small> : null}</td><td>{m.dimm_issues?.length ? m.dimm_issues.slice(0, 3).map((e, i) => <small key={i}>{e.mapped ? `${dimmSlot(e, tx)} · SN ${e.sn}` : dimmSlot(e, tx)}</small>) : '—'}</td><td><ObsTag o={m.observability} tx={tx} /></td></tr>)}</tbody></table></div>
     <Pager total={rows.length} page={page} size={size} setPage={setPage} />
   </section>;
 }

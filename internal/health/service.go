@@ -18,7 +18,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const CurrentRuleVersion = "gpu-health-v1.7.0"
+const CurrentRuleVersion = "gpu-health-v1.8.1"
 
 type prometheusReader interface {
 	BaseURL() string
@@ -235,6 +235,11 @@ func (s *Service) Evaluate(ctx context.Context) (*api.HealthEvaluationRun, error
 				return err
 			}
 			result := evaluateRules(metrics, asset.ModelName, confidence)
+			held, err := heldFaultHits(tx, asset, result.hits, metrics, confidence)
+			if err != nil {
+				return err
+			}
+			applyHeldHits(&result, held)
 			score := api.GPUHealthScore{EvaluationRunID: run.ID, FeatureSnapshotID: snapshot.ID, GPUAssetID: asset.ID, GPUUUID: asset.CurrentUUID, NodeIP: asset.NodeIP, GPUIndex: asset.GPUIndex, ModelName: asset.ModelName, Score: result.score, Level: result.level, DataConfidence: confidence, StabilityScore: result.stability, MemoryScore: result.memory, ThermalScore: result.thermal, PowerScore: result.power, InterconnectScore: result.link, PerformanceScore: result.performance, Evidence: result.evidence, RuleVersion: ruleVersion, Current: true, EvaluatedAt: now}
 			if err := tx.Create(&score).Error; err != nil {
 				return err
@@ -251,7 +256,7 @@ func (s *Service) Evaluate(ctx context.Context) (*api.HealthEvaluationRun, error
 				}
 				run.RuleHitCount++
 			}
-			if err := reconcileFaultEvents(tx, asset, score, result.hits, confidence, now, ruleVersion); err != nil {
+			if err := reconcileFaultEvents(tx, asset, score, result.hits, metrics, confidence, now, ruleVersion); err != nil {
 				return err
 			}
 		}

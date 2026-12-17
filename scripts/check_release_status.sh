@@ -4,11 +4,10 @@ set -euo pipefail
 mode="${1:-check}"
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/deployment_target.sh"
 service_name="${SERVICE_NAME:-atlas.service}"
-git_remote="${GIT_REMOTE:-origin}"
-extra_git_remote="${EXTRA_GIT_REMOTE:-github}"
+git_remote=github
 branch="${BRANCH:-$(git rev-parse --abbrev-ref HEAD)}"
 skip_npm_install="${SKIP_NPM_INSTALL:-0}"
-version_name="${VERSION_NAME:-prod}"
+version_name="${VERSION_NAME:-$(cat "$(dirname "${BASH_SOURCE[0]}")/../VERSION")}"
 release_strategy="${RELEASE_STRATEGY:-remote-source}"
 deployment_stage="${ATLAS_DEPLOYMENT_STAGE:-development}"
 
@@ -32,6 +31,9 @@ if [[ -z "$repo_root" ]]; then
 fi
 cd "$repo_root"
 
+if [[ "$branch" == main && "$(cat VERSION)" == v0.* ]]; then
+  branch=codex/gitlab-v0
+fi
 api_status_url="${remote_url%/}/api/v1/status"
 health_url="${remote_url%/}/health"
 dist_tarball="$repo_root/dist.tar.gz"
@@ -56,10 +58,9 @@ usage() {
   ATLAS_SSH_CONFIG=/path/to/config  # 所有 SSH/rsync 共用的连接配置，不含明文密码
   REMOTE_ROOT=/ops/atlas
   SERVICE_NAME=atlas.service
-  GIT_REMOTE=origin
-  EXTRA_GIT_REMOTE=github
+  GITHUB_PUSH_TARGET=github    # 仅推送 GitHub，GitLab 需用 --push-only --gitlab
   BRANCH=main
-  VERSION_NAME=prod
+  VERSION_NAME=<VERSION>
   SKIP_NPM_INSTALL=1
   ATLAS_DEPLOYMENT_STAGE=development # development 跳过数据库备份；production 发布前执行备份
   RELEASE_STRATEGY=remote-source   # 可设为 legacy-binary 使用旧二进制上传流程
@@ -183,14 +184,8 @@ ensure_ready_for_deploy() {
 
 push_git_updates() {
   print_section "推送 Git 更新"
-  if [[ -n "$ahead_count" && "$ahead_count" != "0" ]]; then
-    git push "$git_remote" "$branch"
-  else
-    echo "$git_remote/$branch 已是最新，无需再次推送。"
-  fi
-
-  if [[ -n "$extra_git_remote" ]] && git remote get-url "$extra_git_remote" >/dev/null 2>&1; then
-    git push "$extra_git_remote" "$branch"
+  if [[ "${SKIP_GIT_PUSH:-0}" != "1" ]]; then
+    BRANCH="$branch" python3 "$repo_root/scripts/push_source_remotes.py"
   fi
 }
 
@@ -305,8 +300,6 @@ if [[ "$mode" == "deploy" || "$mode" == "all" ]]; then
         REMOTE_ROOT="$remote_root" \
         VERSION_NAME="$version_name" \
         BRANCH="$branch" \
-        GIT_REMOTE="$git_remote" \
-        EXTRA_GIT_REMOTE="$extra_git_remote" \
         SKIP_NPM_INSTALL="$skip_npm_install" \
         ATLAS_DEPLOYMENT_STAGE="$deployment_stage" \
         bash "$repo_root/scripts/deploy_remote_source.sh"; then

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"atlas/pkg/api"
@@ -65,63 +66,8 @@ func (n *FeishuNotifier) sendToBot(bot config.FeishuBotConfig, event *api.AlertE
 		title = fmt.Sprintf("🔁 Atlas 重复告警: [%s] (第 %d 次)", event.Level, event.RepeatCount)
 	}
 
-	content := formatAlertContent(event)
-
-	// 构建飞书机器人所需的 JSON 载荷 (使用 interactive 消息卡片)
-	payload := map[string]interface{}{
-		"msg_type": "interactive",
-		"card": map[string]interface{}{
-			"config": map[string]bool{
-				"wide_screen_mode": true,
-			},
-			"header": map[string]interface{}{
-				"title": map[string]string{
-					"tag":     "plain_text",
-					"content": title,
-				},
-				"template": getTemplateColor(event.Level),
-			},
-			"elements": []interface{}{
-				map[string]interface{}{
-					"tag": "div",
-					"text": map[string]string{
-						"tag":     "lark_md",
-						"content": content,
-					},
-				},
-			},
-		},
-	}
-
-	// 添加签名
-	if bot.EnableSignature && bot.Secret != "" {
-		timestamp := time.Now().Unix()
-		sign, err := GenSign(bot.Secret, timestamp)
-		if err != nil {
-			log.Printf("[FeishuNotifier] Bot[%d] Error generating signature: %v", botIndex, err)
-			return
-		}
-		payload["timestamp"] = fmt.Sprintf("%d", timestamp)
-		payload["sign"] = sign
-	}
-
-	jsonData, err := json.Marshal(payload)
-	if err != nil {
-		log.Printf("[FeishuNotifier] Bot[%d] Error marshalling payload: %v", botIndex, err)
-		return
-	}
-
-	resp, err := http.Post(bot.WebhookURL, "application/json", bytes.NewBuffer(jsonData))
-	if err != nil {
-		log.Printf("[FeishuNotifier] Bot[%d] Error sending alert to feishu: %v", botIndex, err)
-		return
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		log.Printf("[FeishuNotifier] Bot[%d] Feishu returned non-OK status: %d", botIndex, resp.StatusCode)
-	} else {
-		log.Printf("[FeishuNotifier] Bot[%d] Alert sent to feishu successfully", botIndex)
+	if err := SendBotCard(bot, title, getTemplateColor(event.Level), formatAlertContent(event)); err != nil {
+		log.Printf("[FeishuNotifier] Bot[%d] Alert delivery failed: %v", botIndex, err)
 	}
 }
 
@@ -195,21 +141,31 @@ func (n *FeishuNotifier) SendCard(title, template, content string) error {
 	if n.cfg == nil || len(n.cfg.Bots) == 0 {
 		return errors.New("no Feishu bot is configured")
 	}
-	sent := false
-	var lastErr error
+	// Let each webhook start immediately even if another is waiting to retry.
+	results := make(chan error, len(n.cfg.Bots))
+	var workers sync.WaitGroup
 	for index, bot := range n.cfg.Bots {
 		if !bot.Enabled || strings.TrimSpace(bot.WebhookURL) == "" {
 			continue
 		}
-		if err := SendBotCard(bot, title, template, content); err != nil {
-			log.Printf("[FeishuNotifier] Bot[%d] Error sending card: %v", index, err)
-			lastErr = err
-			continue
-		}
-		sent = true
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			err := SendBotCard(bot, title, template, content)
+			if err != nil {
+				log.Printf("[FeishuNotifier] Bot[%d] Error sending card: %v", index, err)
+			}
+			results <- err
+		}()
 	}
-	if sent {
-		return nil
+	workers.Wait()
+	close(results)
+	var lastErr error
+	for err := range results {
+		if err == nil {
+			return nil
+		}
+		lastErr = err
 	}
 	if lastErr != nil {
 		return lastErr
@@ -220,9 +176,30 @@ func (n *FeishuNotifier) SendCard(title, template, content string) error {
 // SendBotCard posts a single interactive card to one bot webhook and reports
 // delivery failures to the caller instead of only logging them.
 func SendBotCard(bot config.FeishuBotConfig, title, template, content string) error {
+	return sendBotCard(bot, title, template, content, time.Sleep)
+}
+
+func sendBotCard(bot config.FeishuBotConfig, title, template, content string, wait func(time.Duration)) error {
 	if !bot.Enabled || strings.TrimSpace(bot.WebhookURL) == "" {
 		return errors.New("Feishu bot is not enabled or has no webhook")
 	}
+	endpoint, err := url.Parse(bot.WebhookURL)
+	if err != nil || endpoint.Host == "" || (endpoint.Scheme != "https" && endpoint.Scheme != "http") {
+		return errors.New("invalid Feishu webhook URL")
+	}
+	for _, delay := range [...]time.Duration{0, 60 * time.Second, 180 * time.Second, 300 * time.Second} {
+		if delay > 0 {
+			wait(delay)
+		}
+		err = postBotCard(bot, title, template, content)
+		if err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
+func postBotCard(bot config.FeishuBotConfig, title, template, content string) error {
 	if strings.TrimSpace(template) == "" {
 		template = "blue"
 	}
@@ -280,11 +257,21 @@ func SendBotCard(bot config.FeishuBotConfig, title, template, content string) er
 		return fmt.Errorf("feishu webhook returned HTTP %d", response.StatusCode)
 	}
 	var result struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
+		Code       *int   `json:"code"`
+		LegacyCode *int   `json:"StatusCode"`
+		Msg        string `json:"msg"`
 	}
-	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<16)).Decode(&result); err == nil && result.Code != 0 {
-		return fmt.Errorf("feishu webhook rejected the card: code=%d msg=%s", result.Code, result.Msg)
+	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<16)).Decode(&result); err != nil {
+		return errors.New("invalid Feishu webhook acknowledgement")
+	}
+	if result.Code == nil {
+		result.Code = result.LegacyCode
+	}
+	if result.Code == nil {
+		return errors.New("missing Feishu webhook acknowledgement code")
+	}
+	if *result.Code != 0 {
+		return fmt.Errorf("feishu webhook rejected the card: code=%d msg=%s", *result.Code, result.Msg)
 	}
 	return nil
 }

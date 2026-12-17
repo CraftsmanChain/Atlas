@@ -20,20 +20,7 @@ func evaluateRules(metrics api.FloatMap, model, confidence string) scoreResult {
 	add := func(hit ruleHit) {
 		result.hits = append(result.hits, hit)
 		result.evidence = append(result.evidence, hit.evidence)
-		switch hit.domain {
-		case "stability":
-			result.stability = clamp(result.stability - hit.deduction)
-		case "memory":
-			result.memory = clamp(result.memory - hit.deduction)
-		case "thermal":
-			result.thermal = clamp(result.thermal - hit.deduction)
-		case "power":
-			result.power = clamp(result.power - hit.deduction)
-		case "interconnect":
-			result.link = clamp(result.link - hit.deduction)
-		case "performance":
-			result.performance = clamp(result.performance - hit.deduction)
-		}
+		result.deduct(hit)
 	}
 
 	if value(metrics, "row_remap_failure") > 0 {
@@ -107,31 +94,54 @@ func evaluateRules(metrics api.FloatMap, model, confidence string) scoreResult {
 		add(ruleHit{"high_load_low_sm_clock", "performance", "warning", 15, clock, fmt.Sprintf("< %.0fMHz at util >= 80%%", modelClockFloor(model)), fmt.Sprintf("GPU util avg 15m=%.1f%%, SM clock avg=%.1fMHz", util, clock)})
 	}
 
-	totalDeduction := 0
-	for _, hit := range result.hits {
-		totalDeduction += hit.deduction
-	}
-	score := clamp(100 - totalDeduction)
-	result.score = &score
-	switch {
-	case score >= 90:
-		result.level = "healthy"
-	case score >= 75:
-		result.level = "attention"
-	case score >= 60:
-		result.level = "warning"
-	default:
-		result.level = "critical"
-	}
-	for _, hit := range result.hits {
-		if riskRank(hit.severity) > riskRank(result.level) {
-			result.level = hit.severity
-		}
-	}
+	score, level := scoreAndLevel(result.hits)
+	result.score, result.level = &score, level
 	if len(result.evidence) == 0 {
 		result.evidence = api.StringList{"no_v1_rule_hits"}
 	}
 	return result
+}
+
+// scoreAndLevel turns the deductions of all hits into the 0-100 score and the
+// level; a hit's own severity floors the level.
+func scoreAndLevel(hits []ruleHit) (int, string) {
+	totalDeduction := 0
+	for _, hit := range hits {
+		totalDeduction += hit.deduction
+	}
+	score := clamp(100 - totalDeduction)
+	level := "critical"
+	switch {
+	case score >= 90:
+		level = "healthy"
+	case score >= 75:
+		level = "attention"
+	case score >= 60:
+		level = "warning"
+	}
+	for _, hit := range hits {
+		if riskRank(hit.severity) > riskRank(level) {
+			level = hit.severity
+		}
+	}
+	return score, level
+}
+
+func (r *scoreResult) deduct(hit ruleHit) {
+	switch hit.domain {
+	case "stability":
+		r.stability = clamp(r.stability - hit.deduction)
+	case "memory":
+		r.memory = clamp(r.memory - hit.deduction)
+	case "thermal":
+		r.thermal = clamp(r.thermal - hit.deduction)
+	case "power":
+		r.power = clamp(r.power - hit.deduction)
+	case "interconnect":
+		r.link = clamp(r.link - hit.deduction)
+	case "performance":
+		r.performance = clamp(r.performance - hit.deduction)
+	}
 }
 
 func riskRank(level string) int {
