@@ -32,7 +32,7 @@ fi
 cd "$repo_root"
 
 if [[ "$branch" == main && "$(cat VERSION)" == v0.* ]]; then
-  branch=codex/gitlab-v0
+  branch=gitlab-v0
 fi
 api_status_url="${remote_url%/}/api/v1/status"
 health_url="${remote_url%/}/health"

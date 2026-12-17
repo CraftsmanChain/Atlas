@@ -21,7 +21,3 @@ npm --prefix web ci
 npm --prefix web run build
 go run ./cmd/server -config configs/local.yaml
 ```
-
-打开 [本地总览](http://127.0.0.1:8080/#/overview)。默认使用独立的 SQLite 库，接入数据源前页面为空。
-
-**v0.120.162** 以 v0.120.161 的硬件总览为基线，移除故障预测模块。此后按 v0.x.x 独立维护。

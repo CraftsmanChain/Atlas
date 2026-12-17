@@ -58,7 +58,7 @@ def push(label, target, branch, commit, timeout):
         return label, 127, type(error).__name__
 
 
-STABLE_BRANCH = 'codex/gitlab-v0'
+STABLE_BRANCH = 'gitlab-v0'
 
 
 def gitlab_snapshot(commit, target):

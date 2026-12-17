@@ -42,7 +42,7 @@ class PushTests(unittest.TestCase):
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=12)
 
     def stable(self):
-        self.run_git('switch', '-c', 'codex/gitlab-v0')
+        self.run_git('switch', '-c', 'gitlab-v0')
         (self.repo / 'VERSION').write_text('v0.120.162')
         self.run_git('commit', '-am', 'maintenance line')
         self.flags = ['--gitlab']
@@ -59,7 +59,7 @@ class PushTests(unittest.TestCase):
         self.assertEqual(self.heads(1), [])
         self.flags = ['--gitlab']
         self.assertNotEqual(self.invoke().returncode, 0)
-        self.env['BRANCH'] = 'codex/gitlab-v0'
+        self.env['BRANCH'] = 'gitlab-v0'
         self.assertNotEqual(self.invoke().returncode, 0)
         self.assertEqual(self.heads(1), [])
         self.stable()
@@ -68,7 +68,7 @@ class PushTests(unittest.TestCase):
         self.assertNotEqual(self.invoke().returncode, 0)
         del self.env['BRANCH']
         self.assertEqual(self.invoke().returncode, 0)
-        self.assertEqual(self.heads(0), ['codex/gitlab-v0', 'main'])
+        self.assertEqual(self.heads(0), ['gitlab-v0', 'main'])
         self.assertEqual(self.heads(1), [])
         self.assertEqual(self.run_git('--git-dir', str(self.targets[0]), 'rev-parse', 'main'), main)
 
@@ -85,7 +85,7 @@ class PushTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(self.run_git('rev-parse', 'origin/main^2'), self.run_git('rev-parse', 'HEAD'))
         self.assertEqual(self.run_git('rev-parse', 'origin/main^{tree}'), self.run_git('rev-parse', 'HEAD^{tree}'))
-        self.assertEqual(self.run_git('--git-dir', str(self.targets[0]), 'rev-parse', 'codex/gitlab-v0'),
+        self.assertEqual(self.run_git('--git-dir', str(self.targets[0]), 'rev-parse', 'gitlab-v0'),
                          self.run_git('rev-parse', 'HEAD'))
         self.assertEqual(self.invoke().returncode, 0)
         extra = self.run_git('commit-tree', 'HEAD^{tree}', '-p', 'origin/main', '-m', 'independent')
@@ -103,7 +103,7 @@ class PushTests(unittest.TestCase):
         self.env['PATH'] = str(sentinels) + ':' + self.env['PATH']
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stdout)
-        for target, branch in zip(self.targets, ['codex/gitlab-v0', 'main']):
+        for target, branch in zip(self.targets, ['gitlab-v0', 'main']):
             actual = subprocess.check_output([REAL_GIT, '--git-dir', str(target), 'rev-parse', branch], text=True).strip()
             self.assertEqual(actual, self.run_git('rev-parse', 'HEAD'))
 

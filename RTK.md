@@ -95,7 +95,7 @@ Avoid efficiency traps:
 
 ## Git
 
-- GitHub `main` is v1.x.x. GitHub `codex/gitlab-v0` mirrors the v0.x.x stable source maintained on GitLab `main`. Read `VERSION` for this checkout.
+- GitHub `main` is v1.x.x. GitHub `gitlab-v0` mirrors the v0.x.x stable source maintained on GitLab `main`. Read `VERSION` for this checkout.
 - Push committed source to GitHub by default with `bash scripts/deploy_remote_source.sh --push-only`. Only on an explicit request to update GitLab, run the same command with `--gitlab` from the stable checkout. Never publish v1 to GitLab or merge the research stack into v0.
 
 - Review `git status` and the staged diff before committing.

@@ -21,7 +21,3 @@ npm --prefix web ci
 npm --prefix web run build
 go run ./cmd/server -config configs/local.yaml
 ```
-
-Open the [local overview](http://127.0.0.1:8080/#/overview). The preview uses its own SQLite database and starts empty until you connect data sources.
-
-**v0.120.162** keeps the v0.120.161 hardware overview and removes failure prediction. This stable edition is maintained independently as v0.x.x.
