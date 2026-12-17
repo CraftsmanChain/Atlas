@@ -28,8 +28,6 @@ npm --prefix web run build
 go run ./cmd/server -config configs/local.yaml
 ```
 
-打开 [本地总览](http://127.0.0.1:8080/#/overview)。[本地配置](configs/local.yaml) 使用 SQLite，默认不连接集群。截图使用示例数据，首次启动时没有设备记录。接入监控数据源和硬件采集报告后，相关面板才会显示数据。
-
 ## 后续规划
 
 ### RDMA 无损网络全景观测
@@ -51,6 +49,6 @@ go run ./cmd/server -config configs/local.yaml
 ## 版本与贡献
 
 - **v1.0.0** 起，GitHub `main` 维护 v1.x.x，包含预测性维护研究代码。
-- [稳定分支](https://github.com/CraftsmanChain/Atlas/tree/codex/gitlab-v0) 维护 v0.x.x，与 GitLab 稳定版对应。两条线独立更新。
+- [稳定分支](https://github.com/CraftsmanChain/Atlas/tree/gitlab-v0) 维护 v0.x.x，与 GitLab 稳定版对应。两条线独立更新。
 
 欢迎提交 [Issue](https://github.com/CraftsmanChain/Atlas/issues) 或 Pull Request。请附上复现步骤和脱敏后的样例。提交前运行 `make test`、`npm --prefix web test`、`npm --prefix web run lint` 和前端构建。

@@ -28,8 +28,6 @@ npm --prefix web run build
 go run ./cmd/server -config configs/local.yaml
 ```
 
-Open the [local overview](http://127.0.0.1:8080/#/overview). The [local configuration](configs/local.yaml) uses SQLite with no cluster connection. The screenshot uses sample data. A new instance starts empty until you connect monitoring and supply hardware reports.
-
 ## Roadmap
 
 ### Lossless RDMA networks
@@ -51,6 +49,6 @@ We plan to align scheduling latency, CPU run queues, memory pressure and OOM eve
 ## Releases and contributions
 
 - Starting with **v1.0.0**, GitHub `main` carries v1.x.x and predictive maintenance research.
-- The [stable branch](https://github.com/CraftsmanChain/Atlas/tree/codex/gitlab-v0) tracks the GitLab v0.x.x edition. The two lines ship independently.
+- The [stable branch](https://github.com/CraftsmanChain/Atlas/tree/gitlab-v0) tracks the GitLab v0.x.x edition. The two lines ship independently.
 
 [Issues](https://github.com/CraftsmanChain/Atlas/issues) and pull requests are welcome. Include reproduction steps and sanitized examples. Before submitting, run `make test`, `npm --prefix web test`, `npm --prefix web run lint` and the web build above.
