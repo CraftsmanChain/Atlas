@@ -2,7 +2,7 @@
 
 English · [简体中文](README_zh.md) · [MIT license](LICENSE)
 
-Atlas helps operators trace a cluster-wide health change to a node and a device. When GPU health drops, check collection coverage first, then inspect the affected cards, ECC or XID events, and recovery records. This helps distinguish hardware faults from gaps in monitoring.
+Atlas is a full-stack observability platform for AI compute clusters. It monitors hardware on bare-metal GPU and CPU servers and checks the availability of monitoring data. The project is expanding this cluster-wide view to cover Kubernetes (K8s) clusters and containers, network devices and links, and the Linux kernel.
 
 ![Atlas overview with GPU health, memory, disks, collection coverage and GPU events on sample data](docs/screenshots/overview-en.png)
 
@@ -14,7 +14,7 @@ Atlas helps operators trace a cluster-wide health change to a node and a device.
 | Monitoring | Partial | Connect a Prometheus-compatible source and check scrape targets, freshness, gaps and coverage. |
 | AIOps | Partial | Review rule matches, fault reports and resolution records. The AI assistant is under development. |
 | Operator tools | Partial | Look up OS IPs by hostname and BMC addresses by OS IP, individually or in batches. |
-| Predictive maintenance | Collecting data | Gather device observations, failure examples and repair feedback for offline evaluation. Risk rankings do not estimate failure probabilities or authorize automatic isolation. |
+| Predictive maintenance | Collecting data | Collect device observations, failure samples and repair feedback to evaluate risk rankings offline. |
 
 ## Run locally
 
