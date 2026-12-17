@@ -1,4 +1,4 @@
-# Atlas · 算力集群硬件观测
+# Atlas · 算力集群观测
 
 简体中文 · [English](README.md) · [MIT 许可](LICENSE)
 

@@ -1,4 +1,4 @@
-# Atlas · Hardware monitoring for compute clusters
+# Atlas · Observability for compute clusters
 
 English · [简体中文](README_zh.md) · [MIT license](LICENSE)
 
