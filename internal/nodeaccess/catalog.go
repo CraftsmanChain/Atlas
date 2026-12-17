@@ -10,10 +10,6 @@ func skillCatalog() []SkillDefinition {
 			ID: "atlas-fault-analysis", Version: "v0.1.0", Class: "analysis", Status: "contract_ready",
 			Purpose: Text{ZH: "基于证据引用生成结构化故障分析报告与待验证假设", EN: "Generate structured fault reports and testable hypotheses with evidence references"},
 		},
-		{
-			ID: "atlas-case-learning", Version: "v0.1.0", Class: "learning", Status: "contract_ready",
-			Purpose: Text{ZH: "将人工确认案例整理为脱敏、可审计的训练与评估数据", EN: "Curate confirmed cases into redacted, auditable training and evaluation data"},
-		},
 	}
 }
 

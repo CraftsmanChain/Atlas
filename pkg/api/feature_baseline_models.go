@@ -3,8 +3,7 @@ package api
 import "time"
 
 // GPUFeatureBaseline is a materialized robust distribution for one catalog
-// feature, GPU model and load bucket. It is shared by shadow anomaly,
-// risk-ranking, prediction and degradation consumers.
+// feature, GPU model and load bucket. It supports anomaly and degradation detection.
 type GPUFeatureBaseline struct {
 	ID              uint      `json:"id" gorm:"primaryKey;autoIncrement"`
 	ContractVersion string    `json:"contract_version" gorm:"index;uniqueIndex:idx_feature_baseline_scope"`

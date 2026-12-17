@@ -3,9 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
-	"strconv"
 	"strings"
-	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -20,7 +18,6 @@ type Config struct {
 	Prometheus PrometheusConfig  `yaml:"prometheus"`
 	Inventory  InventoryConfig   `yaml:"inventory"`
 	Health     HealthConfig      `yaml:"health"`
-	History    HistoryConfig     `yaml:"history"`
 	NodeAccess NodeAccessConfig  `yaml:"node_access"`
 	AssetAudit AssetAuditOptions `yaml:"asset_audit"`
 }
@@ -106,34 +103,6 @@ type HealthConfig struct {
 	ScoreInterval    string `yaml:"score_interval"`
 	RuleVersion      string `yaml:"rule_version"`
 	HistoryRetention string `yaml:"history_retention"`
-}
-
-// HistoryConfig controls bounded, read-only inspection and later backfill jobs
-// executed by Atlas on the deployment node. SecretRef is reserved for
-// environment-backed authentication and is never returned by public APIs.
-type HistoryConfig struct {
-	Enabled        bool                  `yaml:"enabled"`
-	AuditInterval  string                `yaml:"audit_interval"`
-	RequestTimeout string                `yaml:"request_timeout"`
-	DatasetDir     string                `yaml:"dataset_dir"`
-	MaxConcurrency int                   `yaml:"max_concurrency"`
-	Sources        []HistorySourceConfig `yaml:"sources"`
-}
-
-type HistorySourceConfig struct {
-	ID        string `yaml:"id"`
-	Name      string `yaml:"name"`
-	Type      string `yaml:"type"`
-	BaseURL   string `yaml:"base_url"`
-	TenantID  string `yaml:"tenant_id"`
-	AuthType  string `yaml:"auth_type"`
-	SecretRef string `yaml:"secret_ref"`
-	// Retention is the operator-declared lookback window for this source (for
-	// example "180d"). It takes precedence over /status/flags so an audit of a
-	// source without that endpoint, or with an unreliable answer, stays honest
-	// about how far back it is allowed to probe. Empty means "ask the source".
-	Retention string `yaml:"retention"`
-	Enabled   bool   `yaml:"enabled"`
 }
 
 type NodeAccessConfig struct {
@@ -257,57 +226,6 @@ func LoadConfig(path string) (*Config, error) {
 	if cfg.Health.HistoryRetention == "" {
 		cfg.Health.HistoryRetention = "365d"
 	}
-	if cfg.History.AuditInterval == "" {
-		cfg.History.AuditInterval = "6h"
-	}
-	if cfg.History.RequestTimeout == "" {
-		cfg.History.RequestTimeout = "60s"
-	}
-	if cfg.History.DatasetDir == "" {
-		cfg.History.DatasetDir = "/mnt/public/atlas/training"
-	}
-	if cfg.History.MaxConcurrency <= 0 {
-		cfg.History.MaxConcurrency = 2
-	}
-	if len(cfg.History.Sources) == 0 && strings.TrimSpace(cfg.Prometheus.BaseURL) != "" {
-		cfg.History.Sources = []HistorySourceConfig{{
-			ID: "current-prometheus", Name: "Current Prometheus", Type: "prometheus",
-			BaseURL: cfg.Prometheus.BaseURL, Enabled: true,
-		}}
-		// Existing deployments gain the read-only audit without requiring an
-		// immediate shared-config rewrite. Explicit source lists still control
-		// whether the history subsystem is enabled.
-		cfg.History.Enabled = true
-	}
-	sourceIDs := make(map[string]struct{}, len(cfg.History.Sources))
-	for _, source := range cfg.History.Sources {
-		if _, exists := sourceIDs[source.ID]; source.ID != "" && exists {
-			return nil, fmt.Errorf("duplicate history source id %q", source.ID)
-		}
-		sourceIDs[source.ID] = struct{}{}
-		if !source.Enabled {
-			continue
-		}
-		if source.ID == "" || source.Name == "" || source.BaseURL == "" {
-			return nil, fmt.Errorf("enabled history sources require id, name, and base_url")
-		}
-		switch source.Type {
-		case "prometheus", "victoriametrics-single", "victoriametrics-cluster":
-		default:
-			return nil, fmt.Errorf("history source %q uses unsupported type %q", source.ID, source.Type)
-		}
-		if source.Type == "victoriametrics-cluster" && source.TenantID == "" {
-			return nil, fmt.Errorf("VictoriaMetrics cluster history source %q requires tenant_id", source.ID)
-		}
-		if source.AuthType != "" && source.AuthType != "none" {
-			if !strings.HasPrefix(source.SecretRef, "env:") || strings.TrimPrefix(source.SecretRef, "env:") == "" {
-				return nil, fmt.Errorf("authenticated history source %q must use a non-empty env: secret_ref", source.ID)
-			}
-		}
-		if err := validateRetentionLookback(source.Retention); err != nil {
-			return nil, fmt.Errorf("history source %q retention: %w", source.ID, err)
-		}
-	}
 	if cfg.AssetAudit.ScheduleHour <= 0 || cfg.AssetAudit.ScheduleHour > 23 {
 		cfg.AssetAudit.ScheduleHour = 5
 	}
@@ -367,28 +285,4 @@ func LoadConfig(path string) (*Config, error) {
 	}
 
 	return &cfg, nil
-}
-
-// validateRetentionLookback rejects a declared retention window that the audit
-// could not honour. An unparsable value would otherwise be silently replaced by
-// the conservative default, widening every historical probe beyond what the
-// operator asked for. Empty is valid and means "ask the source".
-func validateRetentionLookback(value string) error {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return nil
-	}
-	if len(value) >= 2 {
-		unit := strings.ToLower(value[len(value)-1:])
-		if unit == "y" || unit == "w" || unit == "d" {
-			if number, err := strconv.Atoi(value[:len(value)-1]); err == nil && number > 0 {
-				return nil
-			}
-			return fmt.Errorf("invalid duration %q", value)
-		}
-	}
-	if parsed, err := time.ParseDuration(value); err != nil || parsed <= 0 {
-		return fmt.Errorf("invalid duration %q", value)
-	}
-	return nil
 }

@@ -18,7 +18,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const CurrentRuleVersion = "gpu-health-v1.7.0"
+const CurrentRuleVersion = "gpu-health-v1.8.1"
 
 type prometheusReader interface {
 	BaseURL() string
@@ -49,9 +49,7 @@ var metricSpecs = func() []metricSpec {
 	for _, spec := range catalogSpecs {
 		result = append(result, metricSpec{key: spec.Key, query: spec.Query, source: spec.Source, priority: spec.Priority})
 	}
-	// These monitoring-only windows deliberately stay outside the versioned
-	// training feature contract. They drive operational thermal alerts and must
-	// not invalidate an already governed prediction artifact.
+	// These monitoring windows drive thermal alerts.
 	result = append(result,
 		metricSpec{key: "gpu_temp_min_15m", query: "min_over_time(DCGM_FI_DEV_GPU_TEMP[15m])", source: "dcgm_exporter"},
 		metricSpec{key: "gpu_temp_min_5m", query: "min_over_time(DCGM_FI_DEV_GPU_TEMP[5m])", source: "dcgm_exporter"},
@@ -111,7 +109,7 @@ func NewServiceWithAlerts(db *storage.DB, prom prometheusReader, cfg config.Heal
 
 // ParseHistoryRetention accepts Go durations and an operator-friendly integer
 // day suffix such as "365d". Invalid or non-positive values preserve one year
-// of prediction history instead of silently reverting to the old 35-day cap.
+// of health history instead of silently reverting to the old 35-day cap.
 func ParseHistoryRetention(value string) time.Duration {
 	const fallback = 365 * 24 * time.Hour
 	value = strings.TrimSpace(value)
@@ -235,6 +233,11 @@ func (s *Service) Evaluate(ctx context.Context) (*api.HealthEvaluationRun, error
 				return err
 			}
 			result := evaluateRules(metrics, asset.ModelName, confidence)
+			held, err := heldFaultHits(tx, asset, result.hits, metrics, confidence)
+			if err != nil {
+				return err
+			}
+			applyHeldHits(&result, held)
 			score := api.GPUHealthScore{EvaluationRunID: run.ID, FeatureSnapshotID: snapshot.ID, GPUAssetID: asset.ID, GPUUUID: asset.CurrentUUID, NodeIP: asset.NodeIP, GPUIndex: asset.GPUIndex, ModelName: asset.ModelName, Score: result.score, Level: result.level, DataConfidence: confidence, StabilityScore: result.stability, MemoryScore: result.memory, ThermalScore: result.thermal, PowerScore: result.power, InterconnectScore: result.link, PerformanceScore: result.performance, Evidence: result.evidence, RuleVersion: ruleVersion, Current: true, EvaluatedAt: now}
 			if err := tx.Create(&score).Error; err != nil {
 				return err
@@ -251,7 +254,7 @@ func (s *Service) Evaluate(ctx context.Context) (*api.HealthEvaluationRun, error
 				}
 				run.RuleHitCount++
 			}
-			if err := reconcileFaultEvents(tx, asset, score, result.hits, confidence, now, ruleVersion); err != nil {
+			if err := reconcileFaultEvents(tx, asset, score, result.hits, metrics, confidence, now, ruleVersion); err != nil {
 				return err
 			}
 		}

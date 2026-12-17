@@ -3,7 +3,7 @@ package api
 import "time"
 
 // FeatureDefinition is the versioned contract shared by rules, anomaly
-// detection, risk ranking, supervised prediction and degradation detection.
+// detection and degradation detection.
 // A feature value is never meaningful without the definition version that
 // describes its time and missing-data semantics.
 type FeatureDefinition struct {

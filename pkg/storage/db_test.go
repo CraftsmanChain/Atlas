@@ -7,8 +7,6 @@ import (
 	"time"
 
 	"atlas/pkg/api"
-	"gorm.io/driver/sqlite"
-	"gorm.io/gorm"
 )
 
 func TestListIngestionsPaginatesFiltersAndReturnsStats(t *testing.T) {
@@ -96,58 +94,6 @@ func TestInitDBWithDriverRejectsUnknownDriverAndEmptyDSN(t *testing.T) {
 	}
 }
 
-func TestMigrateSchemaRenamesLegacyGPUIdentityTable(t *testing.T) {
-	raw, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "legacy.db")), &gorm.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := raw.Table("historical_gp_uidentity_intervals").
-		AutoMigrate(&api.HistoricalGPUIdentityInterval{}); err != nil {
-		t.Fatal(err)
-	}
-	legacy := api.HistoricalGPUIdentityInterval{
-		IntervalKey: "legacy-row", SourceKey: "primary", BackfillRunID: 1,
-		NodeIP: "10.0.0.1", GPUUUID: "GPU-old", FirstSeenAt: time.Now(), LastSeenAt: time.Now(),
-	}
-	if err := raw.Table("historical_gp_uidentity_intervals").Create(&legacy).Error; err != nil {
-		t.Fatal(err)
-	}
-	if err := migrateSchema(raw); err != nil {
-		t.Fatal(err)
-	}
-	if raw.Migrator().HasTable("historical_gp_uidentity_intervals") ||
-		!raw.Migrator().HasTable("historical_gpu_identity_intervals") {
-		t.Fatal("legacy identity table was not renamed")
-	}
-	var count int64
-	if err := raw.Table("historical_gpu_identity_intervals").Where("interval_key = ?", "legacy-row").Count(&count).Error; err != nil {
-		t.Fatal(err)
-	}
-	if count != 1 {
-		t.Fatalf("legacy identity row count=%d", count)
-	}
-}
-
-func TestBaselineMetricColumnsUseStableAUCNames(t *testing.T) {
-	raw, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "baseline.db")), &gorm.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := migrateSchema(raw); err != nil {
-		t.Fatal(err)
-	}
-	for _, column := range []string{"test_macro_roc_auc", "test_macro_pr_auc", "feature_window_policy", "feature_plane_policy", "feature_audit_status", "excluded_feature_count", "prohibited_feature_count", "statistically_stable_count", "shadow_candidate_count"} {
-		if !raw.Migrator().HasColumn(&api.BaselineModelBuild{}, column) {
-			t.Fatalf("missing stable baseline metric column %s", column)
-		}
-	}
-	for _, column := range []string{"source_baseline_build_id", "scope_event_type", "scope_model_name", "artifact_sha256", "registry_gate_version"} {
-		if !raw.Migrator().HasColumn(&api.PredictionModelSpec{}, column) {
-			t.Fatalf("missing shadow registry provenance column %s", column)
-		}
-	}
-}
-
 func TestNormalizeSelectedTables(t *testing.T) {
 	selected, err := normalizeSelectedTables([]string{" gpu_nodes ", "gpu_assets"})
 	if err != nil {
@@ -158,5 +104,20 @@ func TestNormalizeSelectedTables(t *testing.T) {
 	}
 	if _, err := normalizeSelectedTables([]string{"not_an_atlas_table"}); err == nil {
 		t.Fatal("expected unknown migration table to fail")
+	}
+}
+
+func TestStableSchemaOnlyCreatesOperationalTables(t *testing.T) {
+	db, err := InitDB(filepath.Join(t.TempDir(), "stable.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"prediction_model_specs", "hardware_risk_predictions", "training_matrix_builds", "gpu_risk_queries", "failure_labels"} {
+		if db.Migrator().HasTable(table) {
+			t.Errorf("unexpected table %s", table)
+		}
+	}
+	if !db.Migrator().HasTable(&api.GPUFaultEvent{}) {
+		t.Error("missing hardware event table")
 	}
 }

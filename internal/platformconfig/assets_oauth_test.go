@@ -35,10 +35,10 @@ func TestOAuthAssetSnapshotMappingAtomicityAndStableIDs(t *testing.T) {
 			return
 		}
 		if mode == "asset_dc" {
-			if r.URL.Query().Get("assetDataCenterId") != "town" {
-				t.Error("missing machine scope")
+			if len(r.URL.Query()) != 2 || r.URL.Query().Get("current") != "1" || r.URL.Query().Get("pageSize") != "200" {
+				t.Error("machine list must use pagination parameters only")
 			}
-			fmt.Fprint(w, `{"success":true,"errorCode":0,"data":{"list":[{"id":"town-machine","dataCenterId":"legacy-2","assetDataCenterId":"town"},{"id":"foreign-machine","dataCenterId":"dc-1","assetDataCenterId":"other"}],"total":2,"current":1,"pageSize":200}}`)
+			fmt.Fprint(w, `{"success":true,"errorCode":0,"data":{"list":[{"id":"demo-machine","dataCenterId":"legacy-2","assetDataCenterId":"demo-site"},{"id":"foreign-machine","dataCenterId":"dc-1","assetDataCenterId":"other"}],"total":2,"current":1,"pageSize":200}}`)
 			return
 		}
 		if mode == "fail" {
@@ -138,11 +138,19 @@ func TestOAuthAssetSnapshotMappingAtomicityAndStableIDs(t *testing.T) {
 	if _, err := source.SaveConfig(input); err != nil {
 		t.Fatal("blank secret did not retain current credentials")
 	}
-	assetDC := "town"
+	t.Setenv("ATLAS_ASSET_SITE_ALIASES", "old-a=demo-site,old-b=other")
+	assetDC := "old-a"
 	input.AssetDataCenterID = &assetDC
 	saved, err := source.SaveConfig(input)
-	if err != nil || assetConfigView(saved).AssetDataCenterID != assetDC {
+	if err != nil || assetConfigView(saved).AssetDataCenterID != "demo-site" {
 		t.Fatalf("save machine scope: %v", err)
+	}
+	// Simulate a configuration persisted before upstream site identifiers changed.
+	if err := db.Model(&saved).Update("asset_data_center_id", assetDC).Error; err != nil {
+		t.Fatal(err)
+	}
+	if row, err := source.GetConfig(); err != nil || assetConfigView(row).AssetDataCenterID != "demo-site" {
+		t.Fatal("historical site selection lost")
 	}
 	mode = "asset_dc"
 	result, err = source.Sync(context.Background())
@@ -150,7 +158,7 @@ func TestOAuthAssetSnapshotMappingAtomicityAndStableIDs(t *testing.T) {
 		t.Fatalf("asset center sync: %v", err)
 	}
 	var matched api.InfrastructureAsset
-	if err := db.Where("source_id = ? AND present = ?", "town-machine", true).First(&matched).Error; err != nil || matched.DataCenterID != "dc-1" {
+	if err := db.Where("source_id = ? AND present = ?", "demo-machine", true).First(&matched).Error; err != nil || matched.DataCenterID != "dc-1" {
 		t.Fatalf("selected machine not in cluster inventory: %v", err)
 	}
 	input.ClientID = "changed"

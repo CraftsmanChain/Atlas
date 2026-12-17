@@ -61,14 +61,6 @@ var migrationModels = []migrationModel{
 	{name: "disk_observation_scopes", value: &api.DiskObservationScope{}, order: "scope_id"},
 	{name: "disk_installations", value: &api.DiskInstallation{}, order: "installation_id"},
 	{name: "disk_installation_reconciles", value: &api.DiskInstallationReconcile{}, order: "id", autoIncrement: true},
-	{name: "prediction_model_specs", value: &api.PredictionModelSpec{}, order: "id", autoIncrement: true},
-	{name: "failure_labels", value: &api.FailureLabel{}, order: "id", autoIncrement: true},
-	{name: "hardware_risk_predictions", value: &api.HardwareRiskPrediction{}, order: "id", autoIncrement: true},
-	{name: "monitoring_history_audits", value: &api.MonitoringHistoryAudit{}, order: "id", autoIncrement: true},
-	{name: "history_backfill_runs", value: &api.HistoryBackfillRun{}, order: "id", autoIncrement: true},
-	{name: "historical_fault_candidates", value: &api.HistoricalFaultCandidate{}, order: "id", autoIncrement: true},
-	{name: "historical_gpu_identity_intervals", value: &api.HistoricalGPUIdentityInterval{}, order: "id", autoIncrement: true},
-	{name: "training_dataset_builds", value: &api.TrainingDatasetBuild{}, order: "id", autoIncrement: true},
 }
 
 // MigrateSQLite copies a consistent SQLite backup into PostgreSQL. Existing

@@ -124,21 +124,8 @@ func InitDBWithDriver(driver, dsn string) (*DB, error) {
 }
 
 func migrateSchema(db *gorm.DB) error {
-	// GORM splits the GPU initialism as "gp_u" unless the table name is
-	// explicit. Preserve existing identity backfill data during the one-time
-	// correction to the stable table name.
-	if db.Migrator().HasTable("historical_gp_uidentity_intervals") &&
-		!db.Migrator().HasTable("historical_gpu_identity_intervals") {
-		if err := db.Migrator().RenameTable(
-			"historical_gp_uidentity_intervals",
-			"historical_gpu_identity_intervals",
-		); err != nil {
-			return err
-		}
-	}
 	return db.AutoMigrate(
-		&api.GPURiskModel{}, &api.GPURiskModelBatch{}, &api.GPURiskModelScore{}, &api.GPURiskEvidenceRevision{}, &api.GPURiskOutcomeBatch{}, &api.GPURiskNodeOutcome{}, &api.GPURiskScope{}, &api.GPURiskQuery{}, &api.GPURiskMember{}, &api.GPURiskScore{}, &api.GPURiskJob{},
-		&api.GPURiskSourceCoverageCheck{}, &api.GPURiskOperation{}, &api.GPURiskShadowBatch{}, &api.GPURiskShadowScore{}, &api.GPUCoreEvent{}, &api.GPUCoreEventRun{}, &api.GPUNodeObservation{},
+		&api.LookupBatchGrant{},
 		&api.AlertEvent{},
 		&api.AlertIngestionRecord{},
 		&api.AIAnalysisReport{},
@@ -176,28 +163,6 @@ func migrateSchema(db *gorm.DB) error {
 		&api.DiskObservationScope{},
 		&api.DiskInstallation{},
 		&api.DiskInstallationReconcile{},
-		&api.PredictionModelSpec{},
-		&api.PredictionFeatureParityAudit{},
-		&api.FailureLabel{},
-		&api.HardwareRiskPrediction{},
-		&api.PredictionOutcomeEvaluation{},
-		&api.HardwareFaultFeedbackRequest{},
-		&api.HardwareFaultFeedbackReview{},
-		&api.MonitoringHistoryAudit{},
-		&api.HistoryBackfillRun{},
-		&api.HistoricalFaultCandidate{},
-		&api.HistoricalGPUIdentityInterval{},
-		&api.TrainingDatasetBuild{},
-		&api.TrainingFeatureBuild{},
-		&api.ManualFeedbackFeatureRequestBuild{},
-		&api.TrainingPreparationBuild{},
-		&api.TrainingControlFeatureBuild{},
-		&api.TrainingMatrixBuild{},
-		&api.BaselineModelBuild{},
-		&api.PredictionFeatureReplayRun{},
-		&api.PredictionFeatureDistributionSnapshot{},
-		&api.PredictionLiveCoverageAudit{},
-		&api.PredictionShadowScoringRun{},
 	)
 }
 

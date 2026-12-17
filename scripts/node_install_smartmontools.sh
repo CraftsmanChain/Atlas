@@ -32,18 +32,18 @@ REMOTE
   # Fallback for nodes whose apt mirror lacks the package: copy the identical .deb from the
   # deploy node (sha256 pinned) and dpkg -i it (deps are base libs already present on 22.04).
   if grep -q '^RESULT apt_failed' "$OUT/log/$n.txt" && [ -f "$DEB" ]; then
-    if timeout 60 scp -q -o BatchMode=yes -o ConnectTimeout=8 "$DEB" "root@$n:/tmp/smartmontools_atlas.deb" >> "$OUT/log/$n.txt" 2>&1; then
-      timeout 120 ssh -o BatchMode=yes -o ConnectTimeout=8 "root@$n" "bash -s" >> "$OUT/log/$n.txt" 2>&1 <<REMOTE2
-echo "$DEB_SHA  /tmp/smartmontools_atlas.deb" | sha256sum -c --quiet || { echo "RESULT deb_sha_mismatch"; exit 6; }
-export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1
-dpkg -i /tmp/smartmontools_atlas.deb || { echo "RESULT dpkg_failed"; rm -f /tmp/smartmontools_atlas.deb; exit 7; }
-rm -f /tmp/smartmontools_atlas.deb
-systemctl disable --now smartmontools.service >/dev/null 2>&1
-v=\$(smartctl --version 2>/dev/null | head -1 | cut -d" " -f2)
-[ -n "\$v" ] && echo "RESULT installed_deb \$v" || echo "RESULT verify_failed"
-REMOTE2
-      rc=$?
-    fi
+    timeout 180 ssh -o BatchMode=yes -o ConnectTimeout=8 "root@$n" "set -- $DEB_SHA;" '
+      pkg=$(mktemp --suffix=.deb) || exit 6
+      trap "rm -f -- \"$pkg\"" EXIT
+      trap "exit 1" HUP INT TERM
+      cat > "$pkg" && echo "$1  $pkg" | sha256sum -c --quiet || { echo "RESULT deb_sha_mismatch"; exit 6; }
+      export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1
+      dpkg -i "$pkg" || { echo "RESULT dpkg_failed"; exit 7; }
+      systemctl disable --now smartmontools.service >/dev/null 2>&1
+      v=$(smartctl --version | head -1 | cut -d" " -f2)
+      [ -n "$v" ] && echo "RESULT installed_deb $v" || { echo "RESULT verify_failed"; exit 5; }
+    ' < "$DEB" >> "$OUT/log/$n.txt" 2>&1
+    rc=$?
   fi
   local r; r=$(grep -a '^RESULT ' "$OUT/log/$n.txt" | tail -1 | cut -d' ' -f2-)
   if [ -z "$r" ]; then

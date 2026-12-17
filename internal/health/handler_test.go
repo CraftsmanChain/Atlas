@@ -266,3 +266,38 @@ func TestClassifyTelemetryQualityThresholdBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestFaultEventPriorityCrossesPages(t *testing.T) {
+	db, err := storage.InitDB(t.TempDir() + "/atlas.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, state := range []string{"open", "recovered", "open", "recovered"} {
+		event := api.GPUFaultEvent{EpisodeKey: fmt.Sprint(i), State: state, RuleCode: "ecc"}
+		if err := db.Create(&event).Error; err != nil {
+			t.Fatal(err)
+		}
+		if i < 2 {
+			issue := api.PlatformIssue{IssueKey: fmt.Sprint(i), Status: "open", DetectionSource: "health_rule", SourceRecordID: event.ID}
+			if err := db.Create(&issue).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	handler := NewHandler(db)
+	cursor := ""
+	for id := 1; id <= 4; id++ {
+		w := httptest.NewRecorder()
+		handler.HandleEvents(w, httptest.NewRequest("GET", "/api/v1/fault-events?sort=priority&limit=1"+cursor, nil))
+		var page struct {
+			Data []api.GPUFaultEvent
+			Meta struct {
+				Priority int `json:"next_before_priority"`
+			}
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || len(page.Data) != 1 || page.Data[0].ID != uint(id) {
+			t.Fatalf("page %d: %s", id, w.Body.String())
+		}
+		cursor = fmt.Sprintf("&before_id=%d&before_priority=%d", id, page.Meta.Priority)
+	}
+}

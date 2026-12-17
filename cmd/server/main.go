@@ -21,15 +21,12 @@ import (
 	"atlas/internal/features"
 	"atlas/internal/freshness"
 	ig "atlas/internal/gateway"
-	"atlas/internal/gpurisk"
 	"atlas/internal/health"
-	"atlas/internal/history"
 	"atlas/internal/inventory"
 	"atlas/internal/issues"
 	"atlas/internal/nodeaccess"
 	"atlas/internal/nodehw"
 	"atlas/internal/platformconfig"
-	"atlas/internal/prediction"
 	promclient "atlas/internal/prometheus"
 	"atlas/pkg/config"
 	"atlas/pkg/logging"
@@ -82,9 +79,6 @@ func main() {
 	if err := features.SeedBuiltins(db); err != nil {
 		log.Fatalf("Failed to seed feature catalog: %v", err)
 	}
-	if err := prediction.SeedBuiltins(db); err != nil {
-		log.Fatalf("Failed to seed prediction model contracts: %v", err)
-	}
 	ingestionDB := db
 	if readDSN := strings.TrimSpace(cfg.Storage.IngestionReadDSN); readDSN != "" {
 		ingestionDB, err = storage.OpenReadOnlyDB(readDSN)
@@ -111,6 +105,7 @@ func main() {
 		ingestionStaleAfter,
 	)
 	inventoryHandler := inventory.NewHandler(db)
+	lookupHandler := inventory.NewLookupHandler(db)
 	healthHandler := health.NewHandler(db)
 	diskHealthHandler := diskhealthapi.NewHandler(diskhealthapi.NewService(db))
 	evidenceHandler := evidence.NewHandler(evidence.NewService(db))
@@ -120,11 +115,6 @@ func main() {
 	featureHandler := features.NewHandler(db)
 	baselineHandler := features.NewBaselineHandler(db)
 	degradationHandler := degradation.NewHandler(db)
-	predictionService := prediction.NewServiceWithRetention(db, health.ParseHistoryRetention(cfg.Health.HistoryRetention))
-	predictionHandler := prediction.NewHandlerWithService(predictionService)
-	historyTimeout := parseDurationOrDefault("history source request", cfg.History.RequestTimeout, 60*time.Second)
-	historyService := history.NewService(db, cfg.History, historyTimeout)
-	historyHandler := history.NewHandler(historyService)
 	issueService := issues.NewService(db)
 	issueHandler := issues.NewHandlerWithService(db, issueService)
 	platformConfigHandler := platformconfig.NewHandler(db, cfg.Branding)
@@ -175,13 +165,6 @@ func main() {
 	nodeAccessHandler.SetCollections(nodeEvidenceCollections)
 	go nodeEvidenceCollections.Run(context.Background(), time.Minute)
 	go issueService.Run(context.Background(), time.Minute)
-	go predictionService.RunLabelSync(context.Background(), time.Minute)
-	go predictionService.RunOutcomeSync(context.Background(), time.Minute)
-	go predictionService.RunShadowModelRegistrySync(context.Background(), time.Minute)
-	if cfg.History.Enabled {
-		historyAuditInterval := parseDurationOrDefault("monitoring history audit", cfg.History.AuditInterval, 6*time.Hour)
-		go historyService.Run(context.Background(), historyAuditInterval)
-	}
 
 	// The monitoring data-source address is database-first with the configuration
 	// file as the first-run fallback, so an operator can repoint Atlas at a moved
@@ -199,6 +182,7 @@ func main() {
 			log.Printf("Inventory sync disabled: %v", clientErr)
 		} else {
 			monitoringSource.SetApplier(prometheusClient.SetBaseURL)
+			lookupHandler.SetQuerier(prometheusClient)
 			monitoringInterval := parseDurationOrDefault("monitoring reconciliation", cfg.Inventory.TargetSyncInterval, 10*time.Minute)
 			fullInterval := parseDurationOrDefault("full reconciliation", cfg.Inventory.FullSyncInterval, 24*time.Hour)
 			inventoryService := inventory.NewService(db, prometheusClient, cfg.Inventory)
@@ -259,7 +243,6 @@ func main() {
 	mux.HandleFunc("/api/v1/features/baselines", baselineHandler.HandleCollection)
 	mux.HandleFunc("/api/v1/features/", featureHandler.HandleItem)
 	mux.HandleFunc("/api/v1/issues/summary", issueHandler.HandleSummary)
-	mux.HandleFunc("/api/v1/issues/training-data", issueHandler.HandleTrainingData)
 	mux.HandleFunc("/api/v1/issues", issueHandler.HandleCollection)
 	mux.HandleFunc("/api/v1/issues/", issueHandler.HandleSubresource)
 	mux.HandleFunc("/api/v1/platform-config", platformConfigHandler.Handle)
@@ -277,45 +260,6 @@ func main() {
 	mux.HandleFunc("/api/v1/node-access/checks", nodeAccessHandler.HandleChecks)
 	mux.HandleFunc("/api/v1/node-access/collections", nodeAccessHandler.HandleCollections)
 
-	gpuRiskDailyEnabled := strings.EqualFold(os.Getenv("ATLAS_GPU_RISK_DAILY_ENABLED"), "true")
-	gpuOutcomeEnabled := strings.EqualFold(os.Getenv("ATLAS_GPU_RISK_OUTCOMES_ENABLED"), "true")
-	gpuOperationsEnabled := strings.EqualFold(os.Getenv("ATLAS_GPU_RISK_OPERATIONS_ENABLED"), "true")
-	gpurisk.Handler{DB: db.DB, AutomaticJobsEnabled: gpuRiskDailyEnabled, OutcomeJobsEnabled: gpuOutcomeEnabled, OperationsEnabled: gpuOperationsEnabled}.Register(mux)
-	// Coverage is a separate permission (default off). The daily identity
-	// backfill runs under it unless explicitly disabled.
-	gpuCoverageEnabled := strings.EqualFold(os.Getenv("ATLAS_GPU_RISK_COVERAGE_ENABLED"), "true")
-	gpuIdentityBackfillEnabled := gpuCoverageEnabled && !strings.EqualFold(os.Getenv("ATLAS_GPU_RISK_IDENTITY_BACKFILL_ENABLED"), "false")
-	gpuCoverageOptions := gpurisk.CoverageOptions{
-		IdentityBackfill: gpuIdentityBackfillEnabled,
-		IdentitySource:   strings.TrimSpace(os.Getenv("ATLAS_GPU_RISK_IDENTITY_SOURCE")),
-		StartIdentityBackfill: func(_ context.Context, sourceKey string, start, end time.Time) (uint, error) {
-			run, err := historyService.StartIdentityBackfill(history.BackfillRequest{SourceKey: sourceKey, Start: &start, End: &end})
-			return run.ID, err
-		},
-	}
-	// Core-event ledger (plan v5 M1) reads the monitoring source; separate switch.
-	var gpuCoreEvents gpurisk.RangeQuerier
-	if gpuOperationsEnabled && strings.EqualFold(os.Getenv("ATLAS_GPU_RISK_CORE_EVENTS_ENABLED"), "true") && strings.TrimSpace(monitoringBaseURL) != "" {
-		if c, err := promclient.NewClient(monitoringBaseURL, 90*time.Second); err != nil {
-			log.Printf("GPU core-event ledger disabled: %v", err)
-		} else {
-			gpuCoreEvents = c
-		}
-	}
-	if gpuOperationsEnabled {
-		go gpurisk.RunOperationsWith(context.Background(), db.DB, gpurisk.OperationsConfig{CoreEvents: gpuCoreEvents, Ranking: gpuRiskDailyEnabled, Coverage: gpuCoverageEnabled, Outcomes: gpuOutcomeEnabled, IncidentOutcomes: gpuOutcomeEnabled && strings.EqualFold(os.Getenv("ATLAS_GPU_RISK_INCIDENT_OUTCOMES_ENABLED"), "true"), Shadow: gpuRiskDailyEnabled && strings.EqualFold(os.Getenv("ATLAS_GPU_RISK_SHADOW_ENABLED"), "true"), CoverageOptions: gpuCoverageOptions})
-	} else {
-		if gpuCoverageEnabled {
-			go gpurisk.RunCoverage(context.Background(), db.DB, gpuCoverageOptions)
-		}
-		if gpuOutcomeEnabled {
-			go gpurisk.RunOutcomes(context.Background(), db.DB)
-		}
-		if gpuRiskDailyEnabled {
-			go gpurisk.RunDaily(context.Background(), db.DB)
-		}
-	}
-
 	// 6.4 GPU hardware inventory and collection coverage (read-only).
 	mux.HandleFunc("/api/v1/fleet/summary", inventoryHandler.HandleFleetSummary)
 	mux.HandleFunc("/api/v1/nodes", inventoryHandler.HandleNodes)
@@ -326,6 +270,8 @@ func main() {
 	mux.HandleFunc("/api/v1/inventory/changes", inventoryHandler.HandleChanges)
 	mux.HandleFunc("/api/v1/inventory/source-assets", inventoryHandler.HandleSourceAssets)
 	mux.HandleFunc("/api/v1/inventory/reconciliation", inventoryHandler.HandleReconciliation)
+	mux.HandleFunc("/api/v1/tools/lookup/batch-access", lookupHandler.HandleBatchAccess)
+	mux.HandleFunc("/api/v1/tools/lookup", lookupHandler.HandleLookup)
 	mux.HandleFunc("/api/v1/health/summary", healthHandler.HandleSummary)
 	mux.HandleFunc("/api/v1/health/gpus", healthHandler.HandleScores)
 	mux.HandleFunc("/api/v1/health/runs", healthHandler.HandleRuns)
@@ -368,58 +314,6 @@ func main() {
 	})
 	mux.HandleFunc("/api/v1/degradation/summary", degradationHandler.HandleSummary)
 	mux.HandleFunc("/api/v1/degradation/candidates", degradationHandler.HandleCandidates)
-	mux.HandleFunc("/api/v1/prediction/overview", predictionHandler.HandleOverview)
-	mux.HandleFunc("/api/v1/prediction/models", predictionHandler.HandleModels)
-	mux.HandleFunc("/api/v1/prediction/readiness", predictionHandler.HandleReadiness)
-	mux.HandleFunc("/api/v1/prediction/results", predictionHandler.HandleResults)
-	mux.HandleFunc("/api/v1/prediction/feature-parity", predictionHandler.HandleFeatureParity)
-	mux.HandleFunc("/api/v1/prediction/labels", predictionHandler.HandleLabels)
-	mux.HandleFunc("/api/v1/prediction/accuracy", predictionHandler.HandleAccuracy)
-	mux.HandleFunc("/api/v1/prediction/outcome-report", predictionHandler.HandleOutcomeReport)
-	mux.HandleFunc("/api/v1/prediction/model-governance", predictionHandler.HandleModelGovernance)
-	mux.HandleFunc("/api/v1/prediction/hearank-challenger", predictionHandler.HandleHeaRankChallenger)
-	mux.HandleFunc("/api/v1/prediction/observability-ranking-validation", predictionHandler.HandleObservabilityRankingValidation)
-	mux.HandleFunc("/api/v1/prediction/telemetry-migration-readiness", predictionHandler.HandleTelemetryMigrationReadiness)
-	mux.HandleFunc("/api/v1/prediction/risk-ranking-snapshot", predictionHandler.HandleRiskRankingSnapshot)
-	mux.HandleFunc("/api/v1/prediction/dual-track-validation", predictionHandler.HandleDualTrackValidation)
-	mux.HandleFunc("/api/v1/prediction/label-manifest", predictionHandler.HandleLabelManifest)
-	mux.HandleFunc("/api/v1/prediction/validation-readiness", predictionHandler.HandleValidationReadiness)
-	mux.HandleFunc("/api/v1/prediction/promotion-decision", predictionHandler.HandlePromotionDecision)
-	mux.HandleFunc("/api/v1/prediction/evidence-bundle", predictionHandler.HandleEvidenceBundle)
-	mux.HandleFunc("/api/v1/prediction/human-feedback-manifest", predictionHandler.HandleHumanFeedbackManifest)
-	mux.HandleFunc("/api/v1/prediction/hardware-fault-feedback", predictionHandler.HandleHardwareFaultFeedback)
-	mux.HandleFunc("/api/v1/prediction/hardware-fault-feedback/import", predictionHandler.HandleHardwareFaultFeedbackImport)
-	mux.HandleFunc("/api/v1/prediction/hardware-fault-feedback/episodes", predictionHandler.HandleHardwareFaultEpisodeReport)
-	mux.HandleFunc("/api/v1/prediction/hardware-fault-feedback/value-report", predictionHandler.HandleHardwareFaultValueReport)
-	mux.HandleFunc("/api/v1/prediction/hardware-fault-feedback/", predictionHandler.HandleHardwareFaultFeedbackAction)
-	mux.HandleFunc("/api/v1/prediction/data-drift-report", predictionHandler.HandleDataDriftReport)
-	mux.HandleFunc("/api/v1/prediction/calibration-drift-report", predictionHandler.HandleCalibrationDriftReport)
-	mux.HandleFunc("/api/v1/prediction/feature-drift-report", predictionHandler.HandleFeatureDriftReport)
-	mux.HandleFunc("/api/v1/prediction/outcomes", predictionHandler.HandleOutcomes)
-	mux.HandleFunc("/api/v1/prediction/outcomes/", predictionHandler.HandleOutcome)
-	mux.HandleFunc("/api/v1/prediction/history/sources", historyHandler.HandleSources)
-	mux.HandleFunc("/api/v1/prediction/history/audits", historyHandler.HandleAudits)
-	mux.HandleFunc("/api/v1/prediction/history/backfills", historyHandler.HandleBackfills)
-	mux.HandleFunc("/api/v1/prediction/history/feature-replays", historyHandler.HandleFeatureReplays)
-	mux.HandleFunc("/api/v1/prediction/history/live-coverage", historyHandler.HandleLiveCoverageAudits)
-	mux.HandleFunc("/api/v1/prediction/history/feature-distributions", historyHandler.HandleFeatureDistributions)
-	mux.HandleFunc("/api/v1/prediction/history/shadow-scoring", historyHandler.HandleShadowScoringRuns)
-	mux.HandleFunc("/api/v1/prediction/history/identity-backfills", historyHandler.HandleIdentityBackfills)
-	mux.HandleFunc("/api/v1/prediction/history/identities", historyHandler.HandleIdentities)
-	mux.HandleFunc("/api/v1/prediction/history/datasets", historyHandler.HandleDatasets)
-	mux.HandleFunc("/api/v1/prediction/history/feature-datasets", historyHandler.HandleFeatureDatasets)
-	mux.HandleFunc("/api/v1/prediction/history/feedback-feature-requests", historyHandler.HandleManualFeedbackFeatureRequests)
-	mux.HandleFunc("/api/v1/prediction/history/feedback-feature-requests/run", historyHandler.HandleManualFeedbackFeatureRequestWorker)
-	mux.HandleFunc("/api/v1/prediction/history/training-preparations", historyHandler.HandleTrainingPreparations)
-	mux.HandleFunc("/api/v1/prediction/history/control-feature-datasets", historyHandler.HandleControlFeatureDatasets)
-	mux.HandleFunc("/api/v1/prediction/history/training-matrices", historyHandler.HandleTrainingMatrices)
-	mux.HandleFunc("/api/v1/prediction/history/training-matrices/", historyHandler.HandleTrainingMatrix)
-	mux.HandleFunc("/api/v1/prediction/history/baseline-models", historyHandler.HandleBaselineModels)
-	mux.HandleFunc("/api/v1/prediction/history/baseline-models/", historyHandler.HandleBaselineModel)
-	mux.HandleFunc("/api/v1/prediction/history/model-race", historyHandler.HandleModelRace)
-	mux.HandleFunc("/api/v1/prediction/history/candidates", historyHandler.HandleCandidates)
-	mux.HandleFunc("/api/v1/prediction/history/candidate-rules", historyHandler.HandleCandidateRules)
-	mux.HandleFunc("/api/v1/prediction/history/candidates/", historyHandler.HandleCandidate)
 
 	// 7. 启动服务
 	port := cfg.Gateway.Port

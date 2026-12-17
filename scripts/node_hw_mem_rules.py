@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Memory rules v2 (node-hw-rules-v2.0, memory plan v1.1 section 4 as amended by v1.2). Stdlib only, read-only.
+"""Memory rules v2 (node-hw-rules-v2.4, memory plan v1.1 section 4 as amended by v1.2). Stdlib only, read-only.
 
 Used by node_hw_fleet_report.py. Three independent outputs per collected node (plan v1.1 section 4):
   presence      MEM-S1..S4   (DIMM missing / replaced / capacity drop / configuration)
-  observability MEM-O1..O7   full | limited | blind  ("不可见 != 正常": a clear node on a CE-blind platform is limited)
-  health        MEM-H1..H15  critical / warning / attention, per node and per DIMM
+  observability SSH read access, independent of per-source diagnostics MEM-O1..O8
+  health        MEM-H1..H21  current faults and historical evidence
 Levels are status / degradation rules only - no probability, no action (U4).
 
 Inputs other than the day dir: the cross-day ledger (node_hw_ledger.py), the visibility matrix
@@ -13,18 +13,28 @@ optional Redfish poll result <day>/redfish-mem.json (scripts/node_hw_redfish_pro
 """
 import csv, datetime as dt, json, os, re, sys, urllib.parse, urllib.request
 from collections import Counter, defaultdict
+if __package__:
+    from .node_hw_ledger import _valid_sn
+else:
+    from node_hw_ledger import _valid_sn
 
-RULES = "node-hw-rules-v2.0"
+RULES = "node-hw-rules-v2.4"
+# Only state observed at collection can affect severity. Event rules remain searchable in history.
+CURRENT_RULES = {"mem_h2_disabled", "mem_h3_bad_page", "mem_h15_bmc_health", "mem_h17_edac_ue",
+                 "mem_h18_ce_growth", "mem_h19_sel_ce_repeat", "mem_h20_ue_growth", "mem_h21_page_growth",
+                 "mem_s1_dimm_missing", "mem_s3_capacity_drop"}
 LEVEL_RANK = {"critical": 3, "warning": 2, "attention": 1, "clear": 0}
 TZ = dt.timezone(dt.timedelta(hours=8))
 RULE_LEVEL = {
+    "mem_h17_edac_ue": "critical", "mem_h18_ce_growth": "attention", "mem_h19_sel_ce_repeat": "warning",
+    "mem_h20_ue_growth": "critical", "mem_h21_page_growth": "critical",
     "mem_h1_ue": "critical", "mem_h2_disabled": "critical", "mem_h3_bad_page": "critical",
     "mem_h4_ce_storm": "warning", "mem_h5_ce_limit": "warning", "mem_h6_ce_persistent": "warning",
     "mem_h7_channel_multi": "warning", "mem_h8_ce_after_swap": "warning", "mem_h9_edac": "warning",
     "mem_h14_platform_ce": "warning", "mem_h15_bmc_health": "warning", "mem_s1_dimm_missing": "warning",
     "mem_s3_capacity_drop": "warning",
     "mem_h10_ce_rising": "attention", "mem_h11_ce": "attention", "mem_h12_ue_history": "attention",
-    "mem_h13_mce_undecoded": "attention", "mem_s4_config": "attention",
+    "mem_h13_mce_undecoded": "attention", "mem_s4_config": "attention", "mem_h16_disabled_recovered": "attention",
 }
 DIMM_RULES = ("mem_h4_ce_storm", "mem_h6_ce_persistent", "mem_h7_channel_multi", "mem_h8_ce_after_swap",
               "mem_h10_ce_rising", "mem_h15_bmc_health")
@@ -139,7 +149,19 @@ def load_redfish(day_dir):
         j = json.load(open(p))
     except (OSError, ValueError):
         return None
-    return {t.get("host_ip"): t for t in j.get("targets", []) if t.get("host_ip")}
+    if j.get("day") and j["day"] != os.path.basename(os.path.normpath(day_dir)):
+        return None
+    return {t["host_ip"]: dict(t, sampled_at=j.get("generated_at")) for t in j.get("targets", []) if t.get("host_ip")}
+
+
+def fresh_redfish(rf, ref):
+    # The scheduled 01:00 Redfish poll precedes the 01:40 node collection.
+    # Do not reuse that reading as current on an afternoon recheck.
+    try:
+        sample = dt.datetime.fromisoformat(rf["sampled_at"].replace("Z", "+00:00"))
+        return dt.timedelta() <= ref - sample <= dt.timedelta(hours=1)
+    except (KeyError, AttributeError, ValueError, TypeError):
+        return False
 
 
 def redfish_ledger_records(rf):
@@ -314,7 +336,7 @@ def reconcile(counts, atlas_sel, unparsed, flags_by_ip, clears_today, collected)
 
 # ---------------------------------------------------------------- DIMM sensors from ipmi_exporter (MEM-H15)
 def bmc_dimm_sensors(ref):
-    """Memory-type ipmi sensors with state > 0 over the day, keeping only series whose (host, sensor id) -> name
+    """Latest memory sensor state > 0 at collection, keeping only series whose (host, sensor id) -> name
     mapping is stable (11-27 A6: XFUSION alternates two SDR mappings -> state=2 is an artefact). Returns
     (alerts {ip: [names]}, unstable {ip: n}, sticky {ip: [names]})."""
     res = vm_query('max by (host_ip, id, name) (max_over_time(ipmi_sensor_state{type="Memory"}[1d]))', ref)
@@ -325,12 +347,14 @@ def bmc_dimm_sensors(ref):
         names[(m.get("host_ip"), m.get("id"))].add(m.get("name"))
         ids_of[(m.get("host_ip"), m.get("name"))].add(m.get("id"))
     alerts, unstable, sticky = defaultdict(list), Counter(), defaultdict(list)
-    for r in res:
+    # Use the day only for mapping stability. A recovered peak must not page the operator.
+    current = vm_query('max by (host_ip, id, name) (last_over_time(ipmi_sensor_state{type="Memory"}[5m]))', ref)
+    for r in current:
         m = r["metric"]
-        if float(r["value"][1]) <= 0:
+        if not float(r["value"][1]) > 0:
             continue
         ip, sid, nm = m.get("host_ip"), m.get("id"), m.get("name", "")
-        if len(names[(ip, sid)]) > 1 or len(ids_of[(ip, nm)]) > 1:
+        if names[(ip, sid)] != {nm} or ids_of[(ip, nm)] != {sid}:
             unstable[ip] += 1
             continue
         if re.fullmatch(r"CPU\d_ECC\d", nm):
@@ -439,6 +463,15 @@ def worst(levels):
     return max(levels, key=lambda x: LEVEL_RANK[x]) if levels else "clear"
 
 
+def norm_slot(s):
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+def dmi_label(d):
+    bank = d.get("bank", "")
+    return d.get("slot", "") + (" / " + bank if "CHANNEL" in bank.upper() else "")
+
+
 def dimm_key(e):
     return ("sn:" + e["sn"]) if e.get("sn") else ("loc:" + (e.get("text_loc") or ("#" + e["sensor"] if e.get("sensor") else "#unknown")))
 
@@ -451,6 +484,7 @@ def evaluate_node(ip, ctx, base):
     rows = ctx["ledger_by_ip"].get(ip, [])
     dimm_rec = base["dimm_rec"]
     by_sn = {d["sn"]: d for d in dimm_rec if d.get("sn")}
+    sn_counts = Counter(d.get("sn") for d in dimm_rec)
     repl = ctx["repl_by_ip"].get(ip, [])
     replaced_old = {r["old_sn"]: r for r in repl}
     replaced_new = {r["new_sn"]: r for r in repl if r.get("new_sn")}
@@ -465,6 +499,7 @@ def evaluate_node(ip, ctx, base):
     node = {"ce_7d": 0, "ce_30d": 0, "ue_30d": 0, "ue_total": 0, "ce_total": 0, "ue_last": "", "ce_last": "",
             "disabled_30d": 0, "limit_30d": 0, "new_today": 0, "time_invalid": 0, "vendor_ue_30d": 0}
     dimms = {}
+    fresh_sel_ce = 0
     ce_day_dimms = defaultdict(set)   # day -> DIMM keys with CE (H14)
     for e in rows:
         if e["date"] > day:
@@ -486,12 +521,16 @@ def evaluate_node(ip, ctx, base):
             x = dimms[k] = {"key": k, "slot": e["text_loc"] if e.get("text_loc") and not e["text_loc"].startswith("#") else "",
                             "sensor": ("#" + e["sensor"]) if e.get("sensor") and not e.get("text_loc") else "",
                             "sn": e.get("sn", ""), "part": e.get("part", ""), "size": e.get("size", ""), "vendor": e.get("vendor", ""),
-                            "dmi_slot": (e["slot"] + (" / " + e["bank"] if e.get("bank") and "CHANNEL" in e["bank"].upper() else "")) if e.get("sn") else "",
+                            "event_slots": {}, "ue_slots_30d": Counter(),
                             "bank": e.get("bank", ""), "dmi": {"slot": e.get("slot", ""), "bank": e.get("bank", "")} if e.get("sn") else None,
                             "speed": (d or {}).get("speed", ""), "via": set(), "sources": set(),
                             "ce_30d": 0, "ce_7d": 0, "ce_prev7d": 0, "ce_total": 0, "ue_30d": 0, "ue_total": 0, "disabled_30d": 0,
                             "ce_times": [], "ce_days14": set(), "first": e["date"], "last": e["date"], "first_ce": "", "time_invalid": 0}
         x["first"], x["last"] = min(x["first"], e["date"]), max(x["last"], e["date"])
+        # A serial can move. Preserve the recorded locations independently of today's inventory.
+        loc = e.get("text_loc") or dmi_label(e)
+        if loc and not loc.startswith("#"):
+            x["event_slots"][loc] = max(x["event_slots"].get(loc, ("", "")), (e["date"], e["time"]))
         if e.get("via"):
             x["via"].add(e["via"])
         x["sources"].add(e.get("source") or "sel")
@@ -505,6 +544,8 @@ def evaluate_node(ip, ctx, base):
                 if 0 <= a <= 30:
                     node["ue_30d"] += 1
                     x["ue_30d"] += 1
+                    if loc:
+                        x["ue_slots_30d"][loc] += 1
                     if e.get("source") == "redfish":
                         node["vendor_ue_30d"] += 1
         elif kind == "ce":
@@ -527,14 +568,45 @@ def evaluate_node(ip, ctx, base):
                     x["ce_days14"].add(e["date"])
                 try:
                     t = dt.datetime.fromisoformat("%sT%s" % (e["date"], e["time"])).replace(tzinfo=TZ)
+                    # Use the event timestamp and ledger arrival together. A reread of
+                    # old SEL entries or a clockless Pre-Init event is not a recurrence.
+                    if (e["first_seen"] == day and (e.get("source") or "sel") == "sel"
+                            and 0 <= (ref - t).total_seconds() < 86400 and e.get("sn") not in replaced_old):
+                        fresh_sel_ce += 1
                     if -86400 <= (ref - t).total_seconds() <= 7 * 86400:  # BMC clocks may run ahead
                         x["ce_times"].append(t)
                 except ValueError:
                     pass
         elif kind == "disabled":
+            if valid:
+                # state history keeps every disable day in the ledger; the rules only look at the last 30 days
+                x.setdefault("disabled_days", Counter())[e["date"]] += 1
+                if loc:
+                    x.setdefault("disabled_slots", defaultdict(set))[e["date"]].add(loc)
             if valid and 0 <= a <= 30:
                 node["disabled_30d"] += 1
                 x["disabled_30d"] += 1
+    # SEL disable records are historical. Escalate only with a matching inventory deficit.
+    now_slots = {norm_slot(d["slot"]) for d in dimm_rec if d.get("slot")}
+    hist_max = max([_int(h["dimms"]) or 0 for h in ctx["history"].get(ip, [])] + [0])
+    inventory_ok = bool(dimm_rec) and not re.search(r"no_dimm_inventory|no_dmidecode|cmd_timeout:dmidecode|stopped_in:dimm", base.get("flags", ""))
+    node["disabled_now"] = node["disabled_hist"] = node["disabled_unknown"] = 0
+    for x in dimms.values():
+        if not x["disabled_30d"]:
+            continue
+        old = replaced_old.get(x["sn"])
+        if old and old.get("date") and old["date"] <= day:
+            state = "replaced"
+        elif not inventory_ok:
+            state = "unknown"
+        elif x["sn"] in by_sn or (not x["sn"] and norm_slot(x["slot"]) in now_slots):
+            state = "recovered"
+        elif hist_max > len(dimm_rec) and _valid_sn(x["sn"]) and x["dmi"] and norm_slot(x["dmi"]["slot"]) not in now_slots:
+            state = "current"
+        else:
+            state = "unknown"
+        x["disabled_state"] = state
+        node[{"current": "disabled_now", "unknown": "disabled_unknown"}.get(state, "disabled_hist")] += 1
     m.update(node)
 
     hits = []
@@ -556,11 +628,16 @@ def evaluate_node(ip, ctx, base):
             if c:
                 chan[c].add(k)
     rf = ctx["redfish"].get(ip) if ctx["redfish"] else None
-    rf_bad = {}
-    if rf:
+    rf_bad, old_rf = {}, []
+    fresh = bool(rf and rf.get("status") == "ok" and fresh_redfish(rf, ref))
+    if rf and rf.get("status") == "ok":
         for d in rf.get("dimms", []):
-            if d.get("health") and d["health"] != "OK" and d.get("state", "Enabled") == "Enabled":
-                rf_bad[d.get("sn") or d.get("loc")] = d
+            if d.get("health") in ("Warning", "Critical") and d.get("state", "Enabled") == "Enabled":
+                if fresh and (d.get("sn") or d.get("loc")):
+                    rf_bad[d.get("sn") or d.get("loc")] = d
+                    m["redfish_at"] = rf["sampled_at"]
+                else:
+                    old_rf.append({"time": rf.get("sampled_at"), "slot": d.get("loc"), "sn": d.get("sn"), "health": d["health"]})
     for k, x in dimms.items():
         x["hits"] = []
         old = replaced_old.get(x["sn"]) if x["sn"] else None
@@ -589,6 +666,7 @@ def evaluate_node(ip, ctx, base):
             x["hits"].append("mem_h10_ce_rising")
         if x["sn"] and x["sn"] in rf_bad:
             x["hits"].append("mem_h15_bmc_health")
+            x["bmc_health"] = rf_bad[x["sn"]]["health"]
         if h14:
             x["suppressed"] = [h for h in x["hits"] if h in ("mem_h4_ce_storm", "mem_h6_ce_persistent", "mem_h7_channel_multi")]
             x["hits"] = [h for h in x["hits"] if h not in x["suppressed"]]
@@ -598,7 +676,7 @@ def evaluate_node(ip, ctx, base):
         if not any(x["sn"] == key for x in dimms.values()):
             dd = by_sn.get(key) or {}
             dimms["sn:" + key] = {"key": "sn:" + key, "slot": d.get("loc", ""), "sensor": "", "sn": key, "part": dd.get("part", ""),
-                                  "size": dd.get("size", ""), "vendor": dd.get("vendor", ""), "dmi_slot": dd.get("slot", d.get("loc", "")),
+                                  "size": dd.get("size", ""), "vendor": dd.get("vendor", ""),
                                   "bank": dd.get("bank", ""), "dmi": dd or None, "speed": dd.get("speed", ""), "via": {"redfish"},
                                   "sources": {"redfish"}, "ce_30d": 0, "ce_7d": 0, "ce_prev7d": 0, "ce_total": 0, "ue_30d": 0,
                                   "ue_total": 0, "disabled_30d": 0, "first": day, "last": day, "first_ce": "", "time_invalid": 0,
@@ -609,8 +687,20 @@ def evaluate_node(ip, ctx, base):
 
     # ---------- node-level health
     if m["ue_30d"]: hit("mem_h1_ue")
-    if m["disabled_30d"]: hit("mem_h2_disabled")
-    if (m["hw_corrupted_kb"] or 0) > 0 or m["mem_offline"]: hit("mem_h3_bad_page")
+    if m["disabled_now"]: hit("mem_h2_disabled")
+    if m["disabled_hist"]: hit("mem_h16_disabled_recovered")
+    delta = base.get("session_delta", {})
+    if delta.get("bad_kb"): hit("mem_h3_bad_page")
+    if delta.get("ue"): hit("mem_h17_edac_ue")
+    interval = base.get("interval_delta", {})
+    if interval:
+        m["interval_delta"] = interval
+    if interval.get("ue") and not delta.get("ue"): hit("mem_h20_ue_growth")
+    if interval.get("bad_kb") and not delta.get("bad_kb"): hit("mem_h21_page_growth")
+    if delta.get("ce") or interval.get("ce"): hit("mem_h18_ce_growth")
+    if fresh_sel_ce >= 2 and base.get("edac_ce"):
+        m["fresh_sel_ce"] = fresh_sel_ce
+        hit("mem_h19_sel_ce_repeat")
     if m["limit_30d"]: hit("mem_h5_ce_limit")
     if m["edac"]: hit("mem_h9_edac")
     bmc_alerts = ctx["bmc_sensors"][0].get(ip, []) if ctx["bmc_sensors"] else []
@@ -630,7 +720,7 @@ def evaluate_node(ip, ctx, base):
     # ---------- presence (MEM-S1..S4)
     hist = ctx["history"].get(ip, [])
     presence = []
-    if dimm_rec:
+    if inventory_ok:
         mx = max([_int(h["dimms"]) or 0 for h in hist] + [0])
         prev_rec = ctx["prev_dimms"].get(ip, [])
         # dimm.tsv gained the Bank Locator column on 2026-11-25; a day without it must not make every slot look gone
@@ -638,7 +728,7 @@ def evaluate_node(ip, ctx, base):
         prev_slots = {(d["slot"], d.get("bank", "") if use_bank else "") for d in prev_rec}
         now_slots = {(d["slot"], d.get("bank", "") if use_bank else "") for d in dimm_rec}
         gone = sorted(" / ".join(x for x in s if x) for s in prev_slots - now_slots)
-        if len(dimm_rec) < mx or gone:
+        if len(dimm_rec) < max(mx, len(prev_rec)):
             hit("mem_s1_dimm_missing")
             presence.append({"code": "mem_s1_dimm_missing", "max_14d": mx, "now": len(dimm_rec), "slots_gone": gone})
         mt = base.get("memtotal_kb")
@@ -670,7 +760,7 @@ def evaluate_node(ip, ctx, base):
                               "platform_norm": {r: norms.get((pf_name, r), "") for r in rated if norms.get((pf_name, r))},
                               "below_rated_n": len(slow), "sizes": dict(sizes), "parts": dict(parts)}
         if reasons:
-            hit("mem_s4_config")
+            # Configuration remains visible in inventory, separate from hardware faults.
             presence.append({"code": "mem_s4_config", "reasons": reasons, "sizes": dict(sizes), "rated_speeds": dict(rated),
                              "configured_speeds": dict(conf), "parts": dict(parts), "pairs": m["speed_summary"]["pairs"],
                              "platform_norm": m["speed_summary"]["platform_norm"],
@@ -680,10 +770,12 @@ def evaluate_node(ip, ctx, base):
         presence.append({"code": "mem_s2_replaced", "n_30d": len(swaps)})
     m["presence"] = presence
 
-    # ---------- observability (MEM-O1..O7)
+    # ---------- source diagnostics (MEM-O1..O8)
     pf = ctx["platform_of"](base)
     flags = base.get("flags", "")
     codes = []
+    if not inventory_ok or m["disabled_unknown"]:
+        codes.append("mem_o8_inventory_unverified")
     # sel_incomplete / sel_list_error (collector v2): the listing stopped short of sel info Entries. 11-27: on GOOXI
     # 174.225/245 with a full SEL both ipmitool and ipmi_exporter saw 0 CE while ~1364 CE records were stored.
     if re.search(r"(^|,)(sel_read_error|sel_no_output|no_ipmitool|no_ipmi_dev|cmd_timeout:sel_elist|sel_incomplete:[^,]*|sel_list_error)(,|$)", flags):
@@ -699,10 +791,11 @@ def evaluate_node(ip, ctx, base):
         codes.append("mem_o4_bmc_time_invalid")
     if clears:
         codes.append("mem_o6_sel_cleared")
-    if pf and pf["redfish"] in REDFISH_PLATFORMS and ctx["redfish"] is not None and (not rf or rf.get("status") != "ok"):
+    if old_rf or (pf and pf["redfish"] in REDFISH_PLATFORMS and not fresh):
         codes.append("mem_o7_redfish_unreadable")
-    level = "blind" if "mem_o5_sel_unreadable" in codes else \
-        "limited" if any(c in codes for c in ("mem_o1_sel_full", "mem_o2_platform_no_ce", "mem_o3_slot_unresolved", "mem_o7_redfish_unreadable")) else "full"
+    # A successful read is proof of access even if later commands time out.
+    # Codes describe individual evidence sources only.
+    level = "full" if base.get("ssh_readable") else "limited"
     m["observability"] = {"level": level, "codes": codes,
                           "platform": pf["platform"] if pf else "", "ce_source": pf["ce_source"] if pf else "unlisted",
                           "ceiling": pf["ceiling"] if pf else "L1"}
@@ -716,11 +809,18 @@ def evaluate_node(ip, ctx, base):
                                  "ue_30d", "ue_total", "disabled_30d", "first", "last", "first_ce")}
         if not row["sensor"]:
             row.pop("sensor")
-        row["dmi_slot"] = x["dmi_slot"]
-        cur = by_sn.get(x["sn"]) if x["sn"] else None   # today's dmidecode: configured speed, rank (UI detail)
+        slots = x.get("event_slots", {})
+        row["event_slots"] = sorted(slots, key=slots.get, reverse=True)
+        if slots:
+            row["slot"] = row["event_slots"][0]
+        row["ue_slots_30d"] = dict(x.get("ue_slots_30d", {}))
+        cur = by_sn.get(x["sn"]) if _valid_sn(x["sn"]) and sn_counts[x["sn"]] == 1 else None
+        row["dmi_slot"] = dmi_label(cur) if cur else ""
         if cur:
             row["cfg_speed"] = cur.get("cfg_speed", "")
             row["rank"] = cur.get("rank", "")
+        else:
+            row["speed"] = ""
         row["mapped"] = bool(x["sn"])
         row["via"] = ",".join(sorted(x["via"]))
         row["sources"] = ",".join(sorted(x["sources"]))
@@ -732,11 +832,35 @@ def evaluate_node(ip, ctx, base):
                 row[extra] = x[extra]
         if x["time_invalid"]:
             row["time_invalid"] = x["time_invalid"]
+        if x.get("disabled_days"):
+            # state history for the detail view: each disable day (records that day) + whether it is back today
+            row["disabled_state"] = x.get("disabled_state", "unknown")
+            row["disabled_days"] = [{"date": d, "n": n, "slots": sorted(x.get("disabled_slots", {}).get(d, ()))}
+                                    for d, n in sorted(x["disabled_days"].items())]
         issues.append(row)
-    issues.sort(key=lambda e: (-e["ue_30d"], -e["disabled_30d"], -len(e["hits"]), -e["ue_total"], -e["ce_30d"], -e["ce_total"], e.get("dmi_slot") or e["slot"]))
-    m["dimm_issues"] = issues[:32]
-    m["dimm_warnings"] = sum(1 for e in issues if any(RULE_LEVEL.get(h) == "warning" for h in e["hits"]))
-    m["locs"] = [e["dmi_slot"] or e["slot"] for e in issues[:6] if e["dmi_slot"] or e["slot"]]
-    m["hits"] = sorted(hits, key=lambda h: (-LEVEL_RANK[RULE_LEVEL[h]], h))
-    m["level"] = worst([RULE_LEVEL[h] for h in hits])
+    issues.sort(key=lambda e: (-e["ue_30d"], -(e.get("disabled_state") == "current"), -e["disabled_30d"], -len(e["hits"]), -e["ue_total"], -e["ce_30d"], -e["ce_total"], e.get("dmi_slot") or e["slot"]))
+    history, current = [], []
+    for row in issues:
+        active = [h for h in row["hits"] if h in CURRENT_RULES]
+        if row.get("disabled_state") == "current":
+            active.append("mem_h2_disabled")
+        if active:
+            current.append(dict(row, hits=active))
+        if row["ue_total"] or row["ce_total"] or row.get("disabled_days") or row["disabled_30d"] or row.get("time_invalid"):
+            history.append(dict(row, hits=[h for h in row["hits"] if h not in CURRENT_RULES]))
+    past = [h for h in hits if h not in CURRENT_RULES]
+    if m["hw_corrupted_kb"]:
+        past.append("isolated_pages")
+    if m["mem_offline"]:
+        past.append("kernel_page_offline")
+    if m["disabled_unknown"]:
+        past.append("dimm_disabled_30d")
+    if old_rf:
+        past.append("redfish_health_history")
+    m["history"] = {"hits": past, "dimm_issues": history, "redfish": old_rf}
+    m["dimm_issues"] = current
+    m["dimm_warnings"] = sum(1 for e in current if any(RULE_LEVEL.get(h) == "warning" for h in e["hits"]))
+    m["locs"] = [e["dmi_slot"] or e["slot"] for e in current if e["dmi_slot"] or e["slot"]]
+    m["hits"] = sorted((h for h in hits if h in CURRENT_RULES), key=lambda h: (-LEVEL_RANK[RULE_LEVEL[h]], h))
+    m["level"] = worst([RULE_LEVEL[h] for h in m["hits"]])
     return m

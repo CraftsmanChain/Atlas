@@ -320,7 +320,7 @@ func resolutionEvidence(resolution api.IssueResolution) Item {
 		Detail: map[string]any{
 			"status": resolution.Status, "root_cause": resolution.RootCause, "solution": resolution.Solution,
 			"resolution_process": resolution.ResolutionProcess, "result": resolution.Result,
-			"evidence": resolution.Evidence, "training_eligible": resolution.TrainingEligible,
+			"evidence": resolution.Evidence,
 		},
 		Provenance: "issue_resolutions",
 	}

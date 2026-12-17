@@ -60,6 +60,34 @@ func (c *Client) read(req *http.Request, limit int64) ([]byte, int, error) {
 		return nil, 0, errors.New("platform request failed (network, TLS, redirect or timeout)")
 	}
 	defer res.Body.Close()
+	if res.StatusCode == http.StatusForbidden {
+		// Only surface a bounded numeric provider code and known reason categories.
+		// Error bodies and authentication headers can contain credentials.
+		var denial struct {
+			Code        *int   `json:"code"`
+			ErrorCode   *int   `json:"errorCode"`
+			Error       string `json:"error"`
+			Message     string `json:"message"`
+			Msg         string `json:"msg"`
+			Description string `json:"error_description"`
+		}
+		_ = json.NewDecoder(io.LimitReader(res.Body, 8192)).Decode(&denial)
+		reason := strings.ToLower(strings.Join([]string{denial.Error, denial.Message, denial.Msg, denial.Description, res.Header.Get("WWW-Authenticate")}, " "))
+		detail := ""
+		switch {
+		case strings.Contains(reason, "insufficient_scope"):
+			detail = " (insufficient_scope)"
+		case strings.Contains(reason, "未授权"), strings.Contains(reason, "无权限"), strings.Contains(reason, "没有权限"), strings.Contains(reason, "权限不足"), strings.Contains(reason, "access_denied"), strings.Contains(reason, "access denied"), strings.Contains(reason, "permission denied"):
+			detail = " (upstream access denied)"
+		}
+		if denial.ErrorCode != nil {
+			denial.Code = denial.ErrorCode
+		}
+		if denial.Code != nil {
+			detail += fmt.Sprintf(" upstream_code=%d", *denial.Code)
+		}
+		return nil, res.StatusCode, fmt.Errorf("platform HTTP status 403%s", detail)
+	}
 	if res.StatusCode != http.StatusOK {
 		return nil, res.StatusCode, fmt.Errorf("platform HTTP status %d", res.StatusCode)
 	}
@@ -148,7 +176,7 @@ func (c *Client) ListInAssetCenter(ctx context.Context, endpoint, assetDataCente
 		for attempt := 0; attempt < 2; attempt++ {
 			token, tokenErr := c.accessToken(ctx)
 			if tokenErr != nil {
-				return nil, tokenErr
+				return nil, fmt.Errorf("OAuth token request: %w", tokenErr)
 			}
 			req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 			if reqErr != nil {
@@ -169,7 +197,7 @@ func (c *Client) ListInAssetCenter(ctx context.Context, endpoint, assetDataCente
 				continue
 			}
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("GET list page %d: %w", page, err)
 			}
 			break
 		}

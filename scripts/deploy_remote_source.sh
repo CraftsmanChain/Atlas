@@ -3,23 +3,27 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 push_only=0
-case "${1:-}" in
-  --push-only) push_only=1; shift ;;
-  --help|-h)
-    echo "Usage: bash scripts/deploy_remote_source.sh [--push-only]"
-    echo "--push-only: concurrently push HEAD to GitHub and GitLab; never build or deploy."
-    echo "Overrides: GITHUB_PUSH_TARGET, GITLAB_PUSH_TARGET, GIT_PUSH_TIMEOUT_SECONDS (default 60)."
-    exit 0 ;;
-esac
-if [[ $# != 0 ]]; then echo "Unknown argument: $1" >&2; exit 1; fi
-version_name="${VERSION_NAME:-dev}"
+push_args=()
+for arg in "$@"; do
+  case "$arg" in
+    --push-only) push_only=1 ;;
+    --gitlab) push_args+=(--gitlab) ;;
+    --help|-h)
+      echo "Usage: bash scripts/deploy_remote_source.sh [--push-only] [--gitlab]"
+      echo "--push-only skips deployment. Default is GitHub only."
+      echo "--gitlab also updates GitLab main from the v0 maintenance line."
+      exit 0 ;;
+    *) echo "Unknown argument: $arg" >&2; exit 1 ;;
+  esac
+done
+version_name="${VERSION_NAME:-$(cat "$script_dir/../VERSION")}"
 branch="${BRANCH:-$(git rev-parse --abbrev-ref HEAD)}"
 deployment_stage="${ATLAS_DEPLOYMENT_STAGE:-development}"
 bootstrap="${ATLAS_BOOTSTRAP:-0}"
 prepare_native="${ATLAS_PREPARE_NATIVE:-0}"
 
 if [[ "$push_only" == 1 ]]; then
-  exec python3 "$script_dir/push_source_remotes.py"
+  exec python3 "$script_dir/push_source_remotes.py" ${push_args[@]+"${push_args[@]}"}
 fi
 source "$script_dir/deployment_target.sh"
 
@@ -113,7 +117,7 @@ fi
 echo "Deployment target: $deployment_target ($remote_ssh), runtime=$deployment_runtime, bootstrap=$bootstrap, stage=$deployment_stage"
 
 if [[ "${SKIP_GIT_PUSH:-0}" != "1" ]]; then
-  python3 "$script_dir/push_source_remotes.py"
+  python3 "$script_dir/push_source_remotes.py" ${push_args[@]+"${push_args[@]}"}
 fi
 
 echo "Building web assets locally without replacing current page data"

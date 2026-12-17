@@ -135,6 +135,10 @@ type GPUFaultEvent struct {
 	FirstObservedAt time.Time  `json:"first_observed_at" gorm:"index"`
 	LastObservedAt  time.Time  `json:"last_observed_at" gorm:"index"`
 	RecoveredAt     *time.Time `json:"recovered_at,omitempty" gorm:"index"`
-	CreatedAt       time.Time  `json:"created_at"`
-	UpdatedAt       time.Time  `json:"updated_at"`
+	// RecoveryRuleVersion is the rule version that verified the recovery. Empty
+	// on recovered events means they were closed by pre-v1.8 logic ("rule
+	// stopped matching") or are one-shot XID records.
+	RecoveryRuleVersion string    `json:"recovery_rule_version,omitempty"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
 }

@@ -88,3 +88,15 @@ func TestNewWebHandlerWithoutStaticDirKeepsDefaultRoot(t *testing.T) {
 		t.Fatalf("missing status = %d, want %d", missingRec.Code, http.StatusNotFound)
 	}
 }
+
+func TestUnregisteredAPIDoesNotServeWebApp(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("web"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	res := httptest.NewRecorder()
+	newWebHandler(dir)(res, httptest.NewRequest(http.MethodGet, "/api/v1/unknown", nil))
+	if res.Code != http.StatusNotFound {
+		t.Fatalf("got %d, expected 404", res.Code)
+	}
+}

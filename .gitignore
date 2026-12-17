@@ -1,2 +1,8 @@
 **/__pycache__/
 *.py[cod]
+
+# Local runtime state and release artifacts
+/atlas*.db*
+/bin/
+/logs/
+/dist.tar.gz

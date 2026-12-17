@@ -341,11 +341,30 @@ func (h *Handler) HandleEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if beforeID > 0 {
+	type rankedEvent struct {
+		api.GPUFaultEvent
+		Priority int
+	}
+	ranked := r.URL.Query().Get("sort") == "priority"
+	if ranked {
+		// Group by workflow first, then by observed recovery. A one-shot XID has no open condition.
+		const rank = `(CASE WHEN EXISTS (SELECT 1 FROM platform_issues i WHERE i.detection_source='health_rule' AND i.source_record_id=gpu_fault_events.id AND i.status='open') THEN 0 ELSE 2 END +
+                      CASE WHEN state='open' AND rule_code <> 'recent_xid_change' THEN 0 ELSE 1 END)`
+		query = h.db.Table("(?) AS ranked_events", query.Select("gpu_fault_events.*, "+rank+" AS priority"))
+		if beforeID > 0 {
+			priority, err := strconv.Atoi(r.URL.Query().Get("before_priority"))
+			if err != nil || priority < 0 || priority > 3 {
+				writeError(w, 400, "invalid priority cursor")
+				return
+			}
+			query = query.Where("priority > ? OR (priority = ? AND id < ?)", priority, priority, beforeID)
+		}
+		query = query.Order("priority ASC")
+	} else if beforeID > 0 {
 		query = query.Where("id < ?", beforeID)
 	}
-	var rows []api.GPUFaultEvent
-	if err := query.Order("id DESC").Limit(limit + 1).Find(&rows).Error; err != nil {
+	var rows []rankedEvent
+	if err := query.Select("*").Order("id DESC").Limit(limit + 1).Find(&rows).Error; err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -353,9 +372,11 @@ func (h *Handler) HandleEvents(w http.ResponseWriter, r *http.Request) {
 	if hasMore {
 		rows = rows[:limit]
 	}
+	var nextPriority int
 	var nextBeforeID uint
 	if len(rows) > 0 {
 		nextBeforeID = rows[len(rows)-1].ID
+		nextPriority = rows[len(rows)-1].Priority
 	}
 	type eventWithWorkflow struct {
 		api.GPUFaultEvent
@@ -380,7 +401,7 @@ func (h *Handler) HandleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	result := make([]eventWithWorkflow, 0, len(rows))
 	for _, row := range rows {
-		item := eventWithWorkflow{GPUFaultEvent: row}
+		item := eventWithWorkflow{GPUFaultEvent: row.GPUFaultEvent}
 		if issue, ok := issuesByEventID[row.ID]; ok {
 			item.IssueID = issue.ID
 			item.WorkflowStatus = issue.Status
@@ -388,7 +409,7 @@ func (h *Handler) HandleEvents(w http.ResponseWriter, r *http.Request) {
 		}
 		result = append(result, item)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"data": result, "meta": map[string]any{"total": total, "limit": limit, "has_more": hasMore, "next_before_id": nextBeforeID, "generated_at": time.Now().Format(time.RFC3339)}})
+	writeJSON(w, http.StatusOK, map[string]any{"data": result, "meta": map[string]any{"total": total, "limit": limit, "has_more": hasMore, "next_before_priority": nextPriority, "next_before_id": nextBeforeID, "generated_at": time.Now().Format(time.RFC3339)}})
 }
 
 func (h *Handler) HandleEventSummary(w http.ResponseWriter, r *http.Request) {

@@ -11,7 +11,7 @@
 #
 # Output $ATLAS_HW_COLLECT_ROOT/<YYYY-MM-DD>/
 #   nodes.tsv     ip, entity_kind, name
-#   nodes/<ip>.txt raw per-node sections (##META ##TOOLS ##SELINFO ##SEL ##DIMM ##EDAC ##MEM
+#   nodes/<ip>.txt raw per-node sections (##META ##EDACBASE ##TOOLS ##SELINFO ##SEL ##DIMM ##EDAC ##MEM
 #                 ##SELRAW ##BOARD ##KERNCNT ##KERNLINES ##DISK ##NVME ##RAID ##IOERR ##SMART ##END)
 #   status.tsv    ip, kind, ssh_rc, status, flags      (one row per node; collection anomalies)
 #   smart.tsv     one row per physical disk (see node_hw_smart_parse.py header)
@@ -85,6 +85,9 @@ one() {
   cur=$(LC_ALL=C awk -F'\t' -v ip="$n" '$1==ip{print $2; exit}' "$CURSOR" 2>/dev/null)
   timeout 420 ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new "root@$n" "bash -s -- '$PREFIXES' '$DAYS' '${cur:-0}'" > "$OUT/nodes/$n.txt" 2>&1 <<'REMOTE'
 P="$1"; D="$2"; C="${3:-0}"
+work=$(mktemp -d) || exit 1
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
 export LC_ALL=C
 has() { command -v "$1" >/dev/null 2>&1; }
 # per-command timeout; records "#CMD_TIMEOUT name" so a hung device/BMC is visible instead of losing the node
@@ -97,6 +100,27 @@ echo "hostname=$(hostname)"; echo "kernel=$(uname -r)"; echo "uptime_s=$(cut -d'
 echo "product=$(cat /sys/class/dmi/id/product_name 2>/dev/null)"; echo "vendor=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
 echo "loadavg=$(cut -d" " -f1-3 /proc/loadavg)"; echo "dstate_procs=$(timeout 10 ps -eo stat= 2>/dev/null | grep -c "^D")"
 echo "bios=$(cat /sys/class/dmi/id/bios_version 2>/dev/null)"; echo "cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ //')"
+# Pair reads within this SSH session, bracketing SEL and inventory. Paths
+# distinguish ranks from DIMMs even when the driver exposes identical labels.
+read_edac() {
+  local m d ce ue label
+  for m in /sys/devices/system/edac/mc/mc*; do
+    [ -d "$m" ] || continue
+    for d in "$m"/dimm* "$m"/rank*; do
+      [ -d "$d" ] || continue
+      ce=; ue=; label=
+      [ ! -r "$d/dimm_label" ] || read -r label < "$d/dimm_label"
+      [ ! -r "$d/dimm_ce_count" ] || read -r ce < "$d/dimm_ce_count"
+      [ ! -r "$d/dimm_ue_count" ] || read -r ue < "$d/dimm_ue_count"
+      printf '#entry %s/%s\t%s\tce=%s\tue=%s\n' "${m##*/}" "${d##*/}" "$label" "$ce" "$ue"
+    done
+    [ -r "$m/ce_count" ] || continue
+    printf '#mc %s\t%s\tce=%s\tue=%s\n' "${m##*/}" "$(cat "$m/mc_name" 2>/dev/null)" "$(cat "$m/ce_count")" "$(cat "$m/ue_count" 2>/dev/null)"
+  done
+}
+echo "##EDACBASE"
+read_edac
+grep '^HardwareCorrupted:' /proc/meminfo
 echo "##TOOLS"
 for t in ipmitool dmidecode smartctl nvme storcli storcli64 perccli64 arcconf; do has $t && echo "$t=y" || echo "$t=n"; done
 [ -e /dev/ipmi0 ] || [ -e /dev/ipmi/0 ] || [ -e /dev/ipmidev/0 ] && echo "ipmidev=y" || echo "ipmidev=n"
@@ -109,36 +133,36 @@ echo "##SELTIME"
 has ipmitool && T 15 sel_time ipmitool sel time get 2>&1 | head -2
 echo "##SEL"
 # C-2: whole SEL, no tail (a full GOOXI SEL is 1364 records; the collate step flags sel_large above 5000)
-has ipmitool && T 180 sel_elist ipmitool sel elist > /tmp/.atlas_selall.$$ 2>&1
+has ipmitool && T 180 sel_elist ipmitool sel elist > "$work/selall" 2>&1
 # '#SEL_TOTAL n' = records listed incl. Session Audit, compared with sel info Entries in collate (sel_incomplete)
-echo "#SEL_TOTAL $(grep -c '|' /tmp/.atlas_selall.$$ 2>/dev/null)"
-grep -v "Session Audit" /tmp/.atlas_selall.$$ > /tmp/.atlas_sel.$$ 2>/dev/null; rm -f /tmp/.atlas_selall.$$
-cat /tmp/.atlas_sel.$$ 2>/dev/null
+echo "#SEL_TOTAL $(grep -c '|' "$work/selall" 2>/dev/null)"
+grep -v "Session Audit" "$work/selall" > "$work/sel" 2>/dev/null; rm -f "$work/selall"
+cat "$work/sel" 2>/dev/null
 echo "##SELRAW"
 # Raw event data of memory SEL records. The BMC text often only names a sensor (#0xd3) or "CPU 1 DIMM 0"; the slot is
 # in event data 2/3 and is decoded per board in the fleet report. C-1: no tail limit; only records newer than the
 # cursor (all on the first run, after a SEL clear, or when the cursor record is gone). <=100 new records are read one
 # by one (sel get), more in one verbose pass.
-if has ipmitool && grep -q "| Memory" /tmp/.atlas_sel.$$ 2>/dev/null; then
+if has ipmitool && grep -q "| Memory" "$work/sel" 2>/dev/null; then
   CID=${C%%|*}; CST=${C#*|}; M=0
   if [ "$C" != 0 ] && [ -n "$CID" ]; then
-    st=$(awk -F' *[|] *' -v id="$CID" "$HEXFN"' {x=$1; gsub(/ /,"",x)} hex(x)==hex(id){print $2"|"$3; exit}' /tmp/.atlas_sel.$$)
+    st=$(awk -F' *[|] *' -v id="$CID" "$HEXFN"' {x=$1; gsub(/ /,"",x)} hex(x)==hex(id){print $2"|"$3; exit}' "$work/sel")
     [ "$st" = "$CST" ] && M=$CID
   fi
-  awk -F'|' -v m="$M" "$HEXFN"' $4 ~ /Memory/ {x=$1; gsub(/ /,"",x); if(hex(x)>hex(m)) print x}' /tmp/.atlas_sel.$$ > /tmp/.atlas_selnew.$$
-  NEW=$(wc -l < /tmp/.atlas_selnew.$$)
+  awk -F'|' -v m="$M" "$HEXFN"' $4 ~ /Memory/ {x=$1; gsub(/ /,"",x); if(hex(x)>hex(m)) print x}' "$work/sel" > "$work/selnew"
+  NEW=$(wc -l < "$work/selnew")
   echo "#cursor $M new=$NEW"
   if [ "$M" != 0 ] && [ "$NEW" -le 100 ]; then
     while read -r id; do
       T 10 sel_get ipmitool sel get "0x$id" 2>/dev/null | awk -F' *: ' -v id="$id" '/^ *Sensor Type/{st=$2} /^ *Sensor Number/{sn=$2} /^ *Event Data/{ed=$2} END{if(ed!="" && st ~ /^Memory/) print id"\t"sn"\t"ed}'
-    done < /tmp/.atlas_selnew.$$
+    done < "$work/selnew"
   elif [ "$NEW" -gt 0 ]; then
     T 240 sel_raw ipmitool -v sel elist 2>/dev/null | awk -F' *: ' -v m="$M" "$HEXFN"' /^SEL Record ID/{id=$2; st=sn=""} /^ *Sensor Type/{st=$2} /^ *Sensor Number/{sn=$2}
       /^ *Event Data/{if(st ~ /^Memory/ && hex(id)>hex(m)) print id"\t"sn"\t"$2}'
   fi
-  rm -f /tmp/.atlas_selnew.$$
+  rm -f "$work/selnew"
 fi
-rm -f /tmp/.atlas_sel.$$
+rm -f "$work/sel"
 echo "##BOARD"
 echo "$(cat /sys/class/dmi/id/board_vendor 2>/dev/null)	$(cat /sys/class/dmi/id/board_name 2>/dev/null)"
 echo "##DIMM"
@@ -150,11 +174,7 @@ has dmidecode && T 20 dmidecode dmidecode -t 17 2>/dev/null | awk -F': ' '
   /^\tConfigured (Memory|Clock) Speed:/{cs=$2} /^\tRank:/{rk=$2}
   END{out()}' | grep -v "No Module Installed"
 echo "##EDAC"
-# amd64_edac (Rome/Milan, and Turin on kernels >= 6.x) exposes rank*/ instead of dimm*/ (2026-11-27)
-for f in /sys/devices/system/edac/mc/mc*/dimm*/dimm_ce_count /sys/devices/system/edac/mc/mc*/rank*/dimm_ce_count; do
-  [ -f "$f" ] || continue; d=$(dirname "$f"); echo "$(cat $d/dimm_label 2>/dev/null)	ce=$(cat $f)	ue=$(cat $d/dimm_ue_count 2>/dev/null)"
-done
-for m in /sys/devices/system/edac/mc/mc*; do [ -f "$m/ce_count" ] && echo "#mc $(basename $m)	$(cat $m/mc_name 2>/dev/null)	ce=$(cat $m/ce_count)	ue=$(cat $m/ue_count 2>/dev/null)"; done
+read_edac
 echo "##MEM"
 grep -E "^(MemTotal|HardwareCorrupted)" /proc/meminfo
 if [ -f /var/log/kern.log ]; then

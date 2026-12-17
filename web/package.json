@@ -9,7 +9,6 @@
     "lint": "eslint .",
     "test:health": "node --experimental-strip-types --test tests/hardware-health-report.test.ts",
     "preview": "vite preview",
-    "test:operations": "node --experimental-strip-types --test tests/gpu-risk-operations.test.ts",
     "test": "node --experimental-strip-types --test tests/*.test.ts"
   },
   "dependencies": {

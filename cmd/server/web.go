@@ -11,7 +11,8 @@ func newWebHandler(staticDir string) http.HandlerFunc {
 	staticDir = strings.TrimSpace(staticDir)
 
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		// Unknown API routes must never return the SPA shell.
+		if strings.HasPrefix(r.URL.Path, "/api/") || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
 			http.NotFound(w, r)
 			return
 		}

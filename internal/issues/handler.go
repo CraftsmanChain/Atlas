@@ -34,11 +34,6 @@ func (h *Handler) HandleSummary(w http.ResponseWriter, r *http.Request) {
 		issueError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	trainingEligible, err := countTrainingExamples(h.db)
-	if err != nil {
-		issueError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
 	var total, resolved, ignored, remaining, activeDetection int64
 	statisticsIssues(h.db).Count(&total)
 	statisticsIssues(h.db).Where("status = ?", "resolved").Count(&resolved)
@@ -79,8 +74,7 @@ func (h *Handler) HandleSummary(w http.ResponseWriter, r *http.Request) {
 		"discovered": total, "resolved": resolved, "remaining": remaining, "ignored": ignored, "active_detection": activeDetection,
 		"by_category": byCategory, "resolved_by_category": resolvedByCategory, "remaining_by_category": remainingByCategory,
 		"active_by_category": activeByCategory, "by_status": byStatus, "by_severity": bySeverity,
-		"training_eligible": trainingEligible,
-		"generated_at":      time.Now().Format(time.RFC3339),
+		"generated_at": time.Now().Format(time.RFC3339),
 	}})
 }
 
@@ -150,7 +144,7 @@ func (h *Handler) HandleSubresource(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(path, "/")
 	id, err := strconv.ParseUint(parts[0], 10, 64)
 	if err != nil || id == 0 {
-		issueError(w, http.StatusBadRequest, "invalid issue id")
+		http.NotFound(w, r)
 		return
 	}
 	if len(parts) == 1 && r.Method == http.MethodGet {
@@ -207,7 +201,6 @@ type resolutionRequest struct {
 	Result            string         `json:"result"`
 	Evidence          api.StringList `json:"evidence"`
 	Operator          string         `json:"operator"`
-	TrainingEligible  bool           `json:"training_eligible"`
 }
 
 func (h *Handler) addResolution(w http.ResponseWriter, r *http.Request, id uint) {
@@ -230,17 +223,13 @@ func (h *Handler) addResolution(w http.ResponseWriter, r *http.Request, id uint)
 		issueError(w, http.StatusBadRequest, "resolution content is required")
 		return
 	}
-	if request.TrainingEligible && (request.Status != "resolved" || strings.TrimSpace(request.RootCause) == "" || strings.TrimSpace(request.Solution) == "" || strings.TrimSpace(request.ResolutionProcess) == "" || strings.TrimSpace(request.Result) == "") {
-		issueError(w, http.StatusBadRequest, "training-eligible resolution requires resolved status, cause, solution, process and result")
-		return
-	}
 	var resolution api.IssueResolution
 	err := h.db.Transaction(func(tx *gorm.DB) error {
 		var issue api.PlatformIssue
 		if err := tx.First(&issue, id).Error; err != nil {
 			return err
 		}
-		resolution = api.IssueResolution{IssueID: id, Status: request.Status, RootCause: strings.TrimSpace(request.RootCause), Solution: strings.TrimSpace(request.Solution), ResolutionProcess: strings.TrimSpace(request.ResolutionProcess), Result: strings.TrimSpace(request.Result), Evidence: request.Evidence, Operator: strings.TrimSpace(request.Operator), TrainingEligible: request.TrainingEligible}
+		resolution = api.IssueResolution{IssueID: id, Status: request.Status, RootCause: strings.TrimSpace(request.RootCause), Solution: strings.TrimSpace(request.Solution), ResolutionProcess: strings.TrimSpace(request.ResolutionProcess), Result: strings.TrimSpace(request.Result), Evidence: request.Evidence, Operator: strings.TrimSpace(request.Operator)}
 		if err := tx.Create(&resolution).Error; err != nil {
 			return err
 		}
@@ -262,25 +251,6 @@ func (h *Handler) addResolution(w http.ResponseWriter, r *http.Request, id uint)
 		return
 	}
 	issueJSON(w, http.StatusCreated, map[string]any{"data": resolution})
-}
-
-func (h *Handler) HandleTrainingData(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		issueError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	dataset, err := buildTrainingDataset(h.db, time.Now())
-	if err != nil {
-		issueError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	w.Header().Set("Cache-Control", "private, no-store")
-	w.Header().Set("ETag", `"`+dataset.DatasetID+`"`)
-	w.Header().Set("X-Atlas-Dataset-Schema", dataset.SchemaVersion)
-	if r.URL.Query().Get("download") == "1" {
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-%s.json"`, dataset.SchemaVersion, dataset.DatasetID))
-	}
-	issueJSON(w, http.StatusOK, dataset)
 }
 
 func visibleIssues(db *storage.DB) *gorm.DB {

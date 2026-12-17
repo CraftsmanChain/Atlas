@@ -1,0 +1,12 @@
+# Local preview. No cluster collectors or notification targets.
+gateway:
+  port: "127.0.0.1:8080"
+storage:
+  driver: sqlite
+  dsn: "atlas-local.db"
+logging:
+  dir: "logs/local"
+web:
+  static_dir: "web/dist"
+# Optional server environment variable for renamed asset sites
+# ATLAS_ASSET_SITE_ALIASES=old-a=demo-site,old-b=other

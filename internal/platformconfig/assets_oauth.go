@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 
 	"atlas/pkg/api"
@@ -139,6 +140,20 @@ func (s *AssetSource) platformClient(config api.LXOPAssetConfig) (*opsplatform.C
 	return s.oauth, err
 }
 
+// Resolve historical IDs from deployment configuration, never from a public site list.
+func assetSiteID(id string) string {
+	if id == "" {
+		return ""
+	}
+	for _, pair := range strings.Split(os.Getenv("ATLAS_ASSET_SITE_ALIASES"), ",") {
+		from, to, ok := strings.Cut(pair, "=")
+		if ok && strings.TrimSpace(from) == id && strings.TrimSpace(to) != "" {
+			return strings.TrimSpace(to)
+		}
+	}
+	return id
+}
+
 func (s *AssetSource) fetchSources(ctx context.Context, config api.LXOPAssetConfig) ([]LXOPAsset, []LXOPAsset, error) {
 	if assetAuthType(config.AuthType) == "api_key" {
 		key, err := s.decryptAPIKey(config)
@@ -164,9 +179,9 @@ func (s *AssetSource) fetchSources(ctx context.Context, config api.LXOPAssetConf
 	for i, endpoint := range []string{config.OpsHostURL, config.AssetMachineURL} {
 		assetDC := ""
 		if i == 1 {
-			assetDC = config.AssetDataCenterID
+			assetDC = assetSiteID(config.AssetDataCenterID)
 		}
-		raws, err := client.ListInAssetCenter(ctx, endpoint, assetDC)
+		raws, err := client.List(ctx, endpoint)
 		if err != nil {
 			return nil, nil, fmt.Errorf("platform %s source: %w", sources[i], err)
 		}
@@ -181,7 +196,7 @@ func (s *AssetSource) fetchSources(ctx context.Context, config api.LXOPAssetConf
 					unscoped++
 					continue
 				}
-				if item.AssetDataCenterID != assetDC {
+				if assetSiteID(item.AssetDataCenterID) != assetDC {
 					foreign++
 					continue
 				}

@@ -51,7 +51,7 @@ func TestBuiltinsCoverHealthConsumerAndModelCapabilities(t *testing.T) {
 	for _, name := range []string{"pcie_link_gen_current", "pending_remapped_rows", "corrected_ecc_aggregate", "clock_throttle_reasons", "nvlink_errors", "power_violation_ns", "reliability_violation_ns", "thermal_violation_ns"} {
 		for _, definition := range definitions {
 			if definition.Name == name && contains(definition.Purposes, "health") {
-				t.Fatalf("sparse prediction signal %s must not change live health coverage", name)
+				t.Fatalf("sparse telemetry signal %s must not change live health coverage", name)
 			}
 		}
 	}

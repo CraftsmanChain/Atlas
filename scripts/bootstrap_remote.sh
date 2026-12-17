@@ -60,7 +60,7 @@ fi
 # Generate independent cluster secrets remotely; never copy the old database or env.
 umask 077
 install -d -m 700 /etc/atlas "$remote_root/postgres-data"
-install -d -m 755 "$remote_root/configs" "$remote_root/web" "$remote_root/logs" "$remote_root/training"
+install -d -m 755 "$remote_root/configs" "$remote_root/web" "$remote_root/logs"
 database_password="$(openssl rand -hex 32)"
 master_key="$(openssl rand -base64 32)"
 admin_token="$(openssl rand -hex 32)"

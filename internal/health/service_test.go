@@ -149,7 +149,7 @@ func TestSourceDifferenceIsAuditOnly(t *testing.T) {
 	}
 }
 
-func TestPredictionHistoryRetentionDefaultsToYearAndPrunesConfiguredCutoff(t *testing.T) {
+func TestHealthHistoryRetentionDefaultsToYearAndPrunesConfiguredCutoff(t *testing.T) {
 	if actual := ParseHistoryRetention("365d"); actual != 365*24*time.Hour {
 		t.Fatalf("unexpected day retention: %s", actual)
 	}

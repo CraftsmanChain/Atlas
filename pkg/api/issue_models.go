@@ -42,6 +42,5 @@ type IssueResolution struct {
 	Result            string     `json:"result" gorm:"type:text"`
 	Evidence          StringList `json:"evidence" gorm:"type:text"`
 	Operator          string     `json:"operator" gorm:"index"`
-	TrainingEligible  bool       `json:"training_eligible" gorm:"index"`
 	CreatedAt         time.Time  `json:"created_at" gorm:"index"`
 }

@@ -4,14 +4,17 @@ import { useTranslation } from 'react-i18next';
 import { useTheme } from 'next-themes';
 import {
   Activity, AlertTriangle, BarChart3, HardDrive, Settings2, BookOpen, CheckCircle2,
-  ChevronLeft, ChevronRight, CircleGauge, ClipboardList, Command, Cpu, Database, Download, Eye, Filter, Gauge,
+  ChevronLeft, ChevronRight, CircleGauge, ClipboardList, Command, Cpu, Database, Eye, Filter, Gauge,
   Languages, Layers3, MemoryStick, Menu, Moon, Network,
   Palette, RefreshCw, Save, Search, Server, ShieldAlert, ShieldCheck, Sun,
-  Thermometer, X, Zap, Bot, Construction,
+  Thermometer, X, Zap, Bot, Construction, Wrench,
 } from 'lucide-react';
 import './App.css';
-const GPURisk = lazy(() => import('./GPURisk'));
+import { overviewMemory, type HardwareFleetHead } from './memorySnapshot.ts';
+import { useMemorySignals } from './useMemorySignals';
+import { share, statusSegments, type StatusPart } from './statusBar';
 const HardwareHealth = lazy(() => import('./HardwareHealth'));
+const OpsTools = lazy(() => import('./OpsTools'));
 import { pages, parseRoute, type PageId } from './routes';
 import { readPlatformBrand, writePlatformBrand, fetchJSON, fetchAllPages } from './progressiveLoading';
 
@@ -59,12 +62,12 @@ type FaultAnalysisReport = {
   missing_evidence: FaultReportGap[]; recommended_readonly_checks: LocalizedText[];
   operator_actions: LocalizedText[]; limitations: LocalizedText[]; no_action_executed: boolean;
 };
-type CursorMeta = { total: number; limit: number; has_more: boolean; next_before_id: number };
+type CursorMeta = { total: number; limit: number; has_more: boolean; next_before_id: number; next_before_priority?: number };
 type FaultEventSummary = { total: number; open: number; by_state: Record<string, number>; open_by_severity: Record<string, number>; xid_24h?: number; xid_24h_by_severity?: Record<string, number> };
 type PlatformIssue = { id: number; issue_key: string; category: string; issue_type: string; title: string; description: string; entity_type: string; entity_key: string; node_ip: string; gpu_uuid: string; severity: string; status: string; detection_state: string; detection_source: string; source_record_id: number; first_detected_at: string; last_detected_at: string; source_recovered_at?: string; resolved_at?: string; latest_resolution_id: number };
-type IssueResolution = { id: number; issue_id: number; status: string; root_cause: string; solution: string; resolution_process: string; result: string; evidence: string[]; operator: string; training_eligible: boolean; created_at: string };
+type IssueResolution = { id: number; issue_id: number; status: string; root_cause: string; solution: string; resolution_process: string; result: string; evidence: string[]; operator: string; created_at: string };
 type IssueDetail = { issue: PlatformIssue; resolutions: IssueResolution[]; node_evidence_collection?: NodeEvidenceCollection | null };
-type IssueSummary = { discovered: number; resolved: number; remaining: number; ignored: number; active_detection: number; training_eligible: number; by_category: Record<string, number>; resolved_by_category: Record<string, number>; remaining_by_category: Record<string, number>; active_by_category: Record<string, number>; by_status: Record<string, number>; by_severity: Record<string, number>; generated_at: string };
+type IssueSummary = { discovered: number; resolved: number; remaining: number; ignored: number; active_detection: number; by_category: Record<string, number>; resolved_by_category: Record<string, number>; remaining_by_category: Record<string, number>; active_by_category: Record<string, number>; by_status: Record<string, number>; by_severity: Record<string, number>; generated_at: string };
 type TelemetryQualityItem = { gpu_asset_id: number; gpu_uuid: string; node_ip: string; gpu_index: number; model_name: string; status: string; sample_count_1h?: number; presence_ratio_1h?: number; sample_age_seconds?: number; uuid_presence_flap_count_1h?: number; metric_gap_max_seconds_1h?: number; target_scrape_success_ratio_5m?: number; target_scrape_samples_ratio_5m?: number; target_scrape_duration_ratio_5m?: number; observed_at: string };
 type TelemetryQualitySummary = { total: number; by_status: Record<string, number>; average_presence_ratio_1h: number; max_sample_age_seconds: number; max_metric_gap_seconds_1h?: number; max_uuid_flap_count_1h?: number; min_target_scrape_success_ratio_5m?: number; min_target_scrape_samples_ratio_5m?: number; max_target_scrape_duration_ratio_5m?: number; feature_catalog_version: string; evaluation_run_id: number; evaluated_at?: string };
 type NodeEvidenceRecord = { id: number; collection_id: number; command_id: string; kind: string; status: string; output?: string; output_bytes: number; truncated: boolean; observed_at: string };
@@ -84,32 +87,35 @@ type FleetSummary = {
   latest_sync: SyncRun | null;
 };
 
-const pageIcons = { overview: BarChart3, gpu: Cpu, memory: MemoryStick, disk: HardDrive, data: Database, ai: Bot, settings: Settings2 };
+const pageIcons = { overview: BarChart3, gpu: Cpu, memory: MemoryStick, disk: HardDrive, data: Database, ai: Bot, tools: Wrench, settings: Settings2 };
 const pageGroups: { id: string; zh: string; en: string; pages: PageId[] }[] = [
   { id: 'hardware', zh: '硬件', en: 'HARDWARE', pages: ['overview', 'gpu', 'memory', 'disk'] },
   { id: 'data', zh: '数据', en: 'DATA', pages: ['data'] },
   { id: 'ai', zh: '智能运维', en: 'AIOPS', pages: ['ai'] },
+  { id: 'tools', zh: '运维工具', en: 'OPS TOOLS', pages: ['tools'] },
   { id: 'system', zh: '系统', en: 'SYSTEM', pages: ['settings'] },
 ];
 const pageCopy = (tx: Tx): Record<PageId, { label: string; title: string; desc: string }> => ({
-  overview: { label: tx('总览', 'Overview'), title: tx('总览', 'Overview'), desc: tx('算力集群全景观测', 'Cluster-wide observability') },
+  overview: { label: tx('总览', 'Overview'), title: tx('总览', 'Overview'), desc: tx('算力集群全景观测', 'AI computing power cluster observability') },
   gpu: { label: 'GPU', title: 'GPU', desc: tx('GPU 卡与节点的健康、风险与事件', 'GPU and node health, risk and events') },
   memory: { label: tx('内存', 'Memory'), title: tx('内存', 'Memory'), desc: tx('GPU / CPU 算力节点的内存健康状态', 'Memory health of GPU / CPU compute nodes') },
   disk: { label: tx('硬盘', 'Disks'), title: tx('硬盘', 'Disks'), desc: tx('GPU / CPU 算力节点的硬盘健康状态', 'Disk health of GPU / CPU compute nodes') },
   data: { label: tx('数据采集', 'Data Collection'), title: tx('数据采集', 'Data Collection'), desc: tx('监控采集、资产对账与数据问题', 'Telemetry coverage, asset reconciliation and data issues') },
-  ai: { label: tx('AI 助手', 'AI Assistant'), title: tx('AI 助手', 'AI Assistant'), desc: tx('AI Agent + 运维技能：只读巡检、故障分析、辅助运维（建设中）', 'AI agent + ops skills: read-only checks, fault analysis, assisted operations (in development)') },
+  ai: { label: tx('AI 助手', 'AI Assistant'), title: tx('AI 助手', 'AI Assistant'), desc: tx('AI Agent', 'AI Agent') },
+  tools: { label: tx('信息查询', 'Info Lookup'), title: tx('信息查询', 'Info Lookup'), desc: tx('算力集群信息查询', 'Computing cluster information lookup') },
   settings: { label: tx('设置', 'Settings'), title: tx('设置', 'Settings'), desc: tx('平台、资产源与监控源', 'Platform, asset and monitoring sources') },
 });
 const subPages = (page: PageId, tx: Tx): SubPage[] => ({
   overview: [],
-  gpu: [{ id: 'health', label: tx('健康', 'Health') }, { id: 'ranking', label: tx('风险排名', 'Risk Ranking') }, { id: 'events', label: tx('硬件事件', 'Hardware Events') }, { id: 'degradation', label: tx('性能衰减', 'Degradation') }, { id: 'inventory', label: tx('资产清单', 'Inventory') }],
-  memory: [{ id: 'hits', label: tx('规则命中', 'Rule Hits') }, { id: 'events', label: tx('事件台账', 'Event Ledger') }, { id: 'list', label: tx('全部节点', 'All Nodes') }],
+  gpu: [{ id: 'health', label: tx('健康', 'Health') }, { id: 'events', label: tx('硬件事件', 'Hardware Events') }, { id: 'degradation', label: tx('性能衰减', 'Degradation') }, { id: 'inventory', label: tx('资产清单', 'Inventory') }],
+  memory: [{ id: 'hits', label: tx('当前故障', 'Current faults') }, { id: 'history', label: tx('历史故障', 'Fault history') }, { id: 'events', label: tx('事件台账', 'Event Ledger') }, { id: 'list', label: tx('全部节点', 'All Nodes') }],
   disk: [{ id: 'hits', label: tx('规则命中', 'Rule Hits') }, { id: 'events', label: tx('事件台账', 'Event Ledger') }, { id: 'list', label: tx('全部磁盘', 'All Disks') }],
   data: [{ id: 'targets', label: tx('采集覆盖', 'Coverage') }, { id: 'continuity', label: tx('指标连续性', 'Continuity') }, { id: 'hardware', label: tx('硬件采集', 'Hardware Collection') }, { id: 'assets', label: tx('资产对账', 'Asset Reconciliation') }, { id: 'audit', label: tx('资产核查', 'Asset Audit') }, { id: 'issues', label: tx('问题台账', 'Issue Ledger') }],
-  ai: [{ id: 'inspection', label: tx('只读巡检', 'Read-only Checks') }, { id: 'diagnosis', label: tx('故障分析', 'Fault Analysis') }, { id: 'assistant', label: tx('运维助手', 'Ops Assistant') }, { id: 'skills', label: tx('运维技能', 'Ops Skills') }],
+  ai: [{ id: 'inspection', label: tx('节点巡检', 'Node Inspection') }, { id: 'diagnosis', label: tx('故障分析', 'Fault Analysis') }, { id: 'assistant', label: tx('运维助手', 'Ops Assistant') }],
+  tools: [],
   settings: [{ id: 'platform', label: tx('平台配置', 'Platform') }, { id: 'sync', label: tx('同步审计', 'Sync Audit') }],
 }[page]);
-const defaultSubPage: Record<PageId, string> = { overview: '', gpu: 'health', memory: 'hits', disk: 'hits', data: 'targets', ai: 'inspection', settings: 'platform' };
+const defaultSubPage: Record<PageId, string> = { overview: '', gpu: 'health', memory: 'hits', disk: 'hits', data: 'targets', ai: 'inspection', tools: 'lookup', settings: 'platform' };
 
 function time(value?: string, lang = 'zh-CN') {
   if (!value) return '—';
@@ -119,6 +125,8 @@ function time(value?: string, lang = 'zh-CN') {
 function compareIP(left: string, right: string) { const a = left.split('.').map(Number); const b = right.split('.').map(Number); for (let i = 0; i < Math.max(a.length, b.length); i += 1) { const delta = (a[i] || 0) - (b[i] || 0); if (delta) return delta; } return left.localeCompare(right); }
 function tone(level?: string) { const v = (level || '').toLowerCase(); return v === 'critical' || v === 'error' ? 'danger' : v === 'warning' || v === 'attention' ? 'warning' : v === 'info' ? 'info' : v === 'healthy' || v === 'recovered' ? 'healthy' : 'neutral'; }
 function issueTone(status?: string) { const value = (status || '').toLowerCase(); return value === 'resolved' ? 'healthy' : value === 'in_progress' ? 'info' : value === 'open' ? 'warning' : 'neutral'; }
+// Round down so any deduction never displays as a perfect 100.0 (99.96 -> 99.9).
+function floorScore(value: number) { return (Math.floor(value * 10) / 10).toFixed(1); }
 function Badge({ value, kind = 'neutral' }: { value: string; kind?: string }) { return <span className={`badge ${kind}`}><i />{value}</span>; }
 function Card({ children, className = '', id }: { children: ReactNode; className?: string; id?: string }) { return <section id={id} className={`card ${className}`}>{children}</section>; }
 function CardHead({ code, title, action }: { code?: string; title: string; action?: ReactNode }) { return <div className="card-head"><div>{code && <span>{code}</span>}<h2>{title}</h2></div>{action}</div>; }
@@ -163,8 +171,8 @@ export default function App() {
   const [healthSummary, setHealthSummary] = useState<HealthSummary | null>(null);
   const [faultEvents, setFaultEvents] = useState<FaultEvent[]>([]);
   const [faultMeta, setFaultMeta] = useState<CursorMeta>({ total: 0, limit: 100, has_more: false, next_before_id: 0 });
-  const [faultBeforeID, setFaultBeforeID] = useState(0);
-  const [faultCursorHistory, setFaultCursorHistory] = useState<number[]>([]);
+  const [faultCursor, setFaultCursor] = useState('');
+  const [faultCursorHistory, setFaultCursorHistory] = useState<string[]>([]);
   const [faultLoading, setFaultLoading] = useState(false);
   const [faultSummary, setFaultSummary] = useState<FaultEventSummary | null>(null);
   const [inventoryError, setInventoryError] = useState(false);
@@ -258,7 +266,13 @@ export default function App() {
       setFaultLoading(true);
       try {
         const params = new URLSearchParams({ limit: '100' });
-        if (faultBeforeID > 0) params.set('before_id', String(faultBeforeID));
+        if (page === 'gpu') {
+          params.set('sort', 'priority');
+          if (faultCursor) {
+            const [id, priority] = faultCursor.split(',');
+            params.set('before_id', id); params.set('before_priority', priority);
+          }
+        }
         if (query.trim()) params.set('q', query.trim());
         if (level) params.set('severity', level);
         const response = await fetch(`/api/v1/fault-events?${params.toString()}`);
@@ -266,14 +280,14 @@ export default function App() {
         const payload = await response.json();
         if (cancelled) return;
         setFaultEvents(Array.isArray(payload.data) ? payload.data : []);
-        setFaultMeta({ total: Number(payload.meta?.total || 0), limit: Number(payload.meta?.limit || 100), has_more: Boolean(payload.meta?.has_more), next_before_id: Number(payload.meta?.next_before_id || 0) });
+        setFaultMeta({ next_before_priority: Number(payload.meta?.next_before_priority || 0), total: Number(payload.meta?.total || 0), limit: Number(payload.meta?.limit || 100), has_more: Boolean(payload.meta?.has_more), next_before_id: Number(payload.meta?.next_before_id || 0) });
       } catch { if (!cancelled) setFaultMeta(current => ({ ...current, has_more: false })); }
       finally { if (!cancelled) setFaultLoading(false); }
     };
     const debounce = window.setTimeout(loadFaultPage, query ? 250 : 0);
     return () => { cancelled = true; window.clearTimeout(debounce); };
-  }, [page, subPage.gpu, faultBeforeID, query, level, issueRefresh]);
-  useEffect(() => { setFaultBeforeID(0); setFaultCursorHistory([]); }, [query, level]);
+  }, [page, subPage.gpu, faultCursor, query, level, issueRefresh]);
+  useEffect(() => { setFaultCursor(''); setFaultCursorHistory([]); }, [query, level]);
   useEffect(() => {
     let cancelled = false;
     if (page !== 'data' || subPage.data !== 'issues') return;
@@ -343,8 +357,8 @@ export default function App() {
   const collectionSources = Object.entries(freshness?.sources || {}).filter(([, source]) => source.collection_status === 'running' || source.collection_status === 'overdue');
   const overdueSources = collectionSources.filter(([, source]) => source.collection_status === 'overdue');
   const currentSubPages = subPages(page, tx);
-  const nextFaultPage = () => { if (faultMeta.has_more && faultMeta.next_before_id) { setFaultCursorHistory(current => [...current, faultBeforeID]); setFaultBeforeID(faultMeta.next_before_id); } };
-  const previousFaultPage = () => { if (faultCursorHistory.length) { const previous = faultCursorHistory[faultCursorHistory.length - 1]; setFaultCursorHistory(current => current.slice(0, -1)); setFaultBeforeID(previous); } };
+  const nextFaultPage = () => { if (faultMeta.has_more && faultMeta.next_before_id) { setFaultCursorHistory(current => [...current, faultCursor]); setFaultCursor(`${faultMeta.next_before_id},${faultMeta.next_before_priority}`); } };
+  const previousFaultPage = () => { if (faultCursorHistory.length) { const previous = faultCursorHistory[faultCursorHistory.length - 1]; setFaultCursorHistory(current => current.slice(0, -1)); setFaultCursor(previous); } };
   const nextIssuePage = () => { if (issueMeta.has_more && issueMeta.next_before_id) { setIssueCursorHistory(current => [...current, issueBeforeID]); setIssueBeforeID(issueMeta.next_before_id); } };
   const previousIssuePage = () => { if (issueCursorHistory.length) { const previous = issueCursorHistory[issueCursorHistory.length - 1]; setIssueCursorHistory(current => current.slice(0, -1)); setIssueBeforeID(previous); } };
   const refresh = () => { void load(); setIssueRefresh(value => value + 1); };
@@ -365,13 +379,12 @@ export default function App() {
         <div className="top-actions"><LanguageButton i18n={i18n} zh={zh} /><ThemeButton tx={tx} /><button className="icon-btn" onClick={refresh} title={tx('刷新', 'Refresh')}><RefreshCw size={16} className={refreshing ? 'spin' : ''} /></button></div>
       </header>
       <div className="content">
-        <div className="page-head"><div><h1>{copy[page].title}</h1>{copy[page].desc && <p>{copy[page].desc}</p>}</div><div className="page-meta">{page === 'ai' ? <Badge value={tx('建设中', 'IN DEVELOPMENT')} kind="neutral" /> : page === 'memory' || page === 'disk' ? <Badge value={tx('日更', 'DAILY')} kind="info" /> : <><Badge value={platformConfig.environment} kind="info" /><Badge value={`DATA ${freshnessStatus}`} kind={freshnessTone} />{collectionSources.length > 0 && <Badge value={overdueSources.length > 0 ? tx('采集超时', 'COLLECTION OVERDUE') : tx('采集中', 'COLLECTING')} kind={overdueSources.length > 0 ? 'warning' : 'info'} />}<span title={tx('源数据最新观测时间', 'Latest source observation')}>{freshnessLatest ? time(freshnessLatest, lang) : '—'}</span></>}</div></div>
+        <div className="page-head"><div><h1>{copy[page].title}</h1>{copy[page].desc && <p>{copy[page].desc}</p>}</div><div className="page-meta">{page === 'ai' ? <Badge value={tx('建设中', 'IN DEVELOPMENT')} kind="neutral" /> : page === 'tools' ? <Badge value={tx('只读', 'READ-ONLY')} kind="info" /> : page === 'memory' || page === 'disk' ? <Badge value={tx('日更', 'DAILY')} kind="info" /> : <><Badge value={platformConfig.environment} kind="info" /><Badge value={`DATA ${freshnessStatus}`} kind={freshnessTone} />{collectionSources.length > 0 && <Badge value={overdueSources.length > 0 ? tx('采集超时', 'COLLECTION OVERDUE') : tx('采集中', 'COLLECTING')} kind={overdueSources.length > 0 ? 'warning' : 'info'} />}<span title={tx('源数据最新观测时间', 'Latest source observation')}>{freshnessLatest ? time(freshnessLatest, lang) : '—'}</span></>}</div></div>
         {page !== 'memory' && page !== 'disk' && overdueSources.length > 0 && <div className="collection-alert"><AlertTriangle size={17} /><div><b>{tx('监控采集超过 10 分钟未完成', 'Collection overdue > 10 min')}</b><span>{overdueSources.map(([name, source]) => `${name.toUpperCase()} ${Math.floor((source.collection_age_seconds || 0) / 60)}m`).join(' · ')}</span></div></div>}
         {currentSubPages.length > 0 && <nav className="subnav" aria-label={tx('页面分区', 'Page sections')}>{currentSubPages.map(item => <button key={item.id} className={subPage[page] === item.id ? 'active' : ''} onClick={() => selectSubPage(item.id)}>{item.label}</button>)}</nav>}
         <AnimatePresence mode="wait"><motion.div key={page} className={page === 'overview' ? 'overview-page' : 'secondary-page'} initial={{ opacity: 0, y: 5 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: .12 }}>
           {page === 'overview' && <Overview tx={tx} faults={openFaults} faultSummary={faultSummary} hosts={hosts} loading={loading} summary={summary} models={fleetModels} healthSummary={healthSummary} inventoryError={inventoryError} navigate={navigate} />}
           {page === 'gpu' && (subPage.gpu === 'health' || subPage.gpu === 'inventory') && <Gpus tx={tx} view={subPage.gpu} assets={gpuAssets} models={fleetModels} loading={loading} inventoryError={inventoryError} healthScores={healthScores} healthSummary={healthSummary} lang={lang} />}
-          {page === 'gpu' && subPage.gpu === 'ranking' && <Suspense fallback={<p>{tx('加载中…', 'Loading…')}</p>}><PageErrorBoundary title={tx('GPU 风险排名读取失败', 'GPU ranking error')}><GPURisk tx={tx} /></PageErrorBoundary></Suspense>}
           {page === 'gpu' && subPage.gpu === 'events' && <HardwareEvents tx={tx} faultRows={faultEvents} faultMeta={faultMeta} faultPage={faultCursorHistory.length + 1} faultLoading={faultLoading} previousFaultPage={previousFaultPage} nextFaultPage={nextFaultPage} query={query} setQuery={setQuery} level={level} setLevel={setLevel} selectIssue={setSelectedIssueID} selectReport={setSelectedFaultReportID} lang={lang} />}
           {page === 'gpu' && subPage.gpu === 'degradation' && <Validations tx={tx} summary={degradationSummary} candidates={degradationCandidates} lang={lang} />}
           {page === 'memory' && <Suspense fallback={<div aria-busy="true">{tx('加载中…', 'Loading…')}</div>}><PageErrorBoundary title={tx('硬件快照读取失败', 'Hardware snapshot error')}><HardwareHealth tx={tx} lang={lang} kind="memory" view={subPage.memory} /></PageErrorBoundary></Suspense>}
@@ -382,6 +395,7 @@ export default function App() {
           {page === 'data' && (subPage.data === 'targets' || subPage.data === 'continuity') && <Quality tx={tx} view={subPage.data} targets={targets} summary={summary} inventoryError={inventoryError} syncRuns={syncRuns} assetChanges={assetChanges} telemetry={telemetryQuality} telemetrySummary={telemetryQualitySummary} lang={lang} />}
           {page === 'settings' && subPage.settings === 'platform' && <PlatformSettings tx={tx} value={platformConfig} onSaved={setPlatformConfig} />}
           {page === 'ai' && <UnderConstruction tx={tx} view={subPage.ai} />}
+          {page === 'tools' && <Suspense fallback={<div aria-busy="true">{tx('加载中…', 'Loading…')}</div>}><PageErrorBoundary title={tx('运维工具页面异常', 'Ops tools page error')}><OpsTools tx={tx} view={subPage.tools} /></PageErrorBoundary></Suspense>}
           {page === 'data' && subPage.data === 'audit' && <PageErrorBoundary title={tx('资产核查页面异常', 'Asset audit page error')}><AssetAuditCheck tx={tx} lang={lang} /></PageErrorBoundary>}
           {page === 'settings' && subPage.settings === 'sync' && <Quality tx={tx} view="audit" targets={targets} summary={summary} inventoryError={inventoryError} syncRuns={syncRuns} assetChanges={assetChanges} telemetry={telemetryQuality} telemetrySummary={telemetryQualitySummary} lang={lang} />}
         </motion.div></AnimatePresence>
@@ -403,29 +417,41 @@ function ThemeButton({ tx }: { tx: Tx }) {
   return <div className="theme-menu"><button className="icon-btn" onClick={() => setOpen(!open)} title={tx('外观', 'Appearance')}><Palette size={16} /></button>{open && <div className="popover">{themes.map(x => <button key={x.id} className={theme === x.id ? 'active' : ''} onClick={() => { setTheme(x.id); setOpen(false); }}><x.icon size={15} />{x.label}{theme === x.id && <CheckCircle2 size={14} />}</button>)}</div>}</div>;
 }
 
-type HardwareFleetHead = { day: string; collected_at: string | null; coverage: { nodes_total: number; collected: number }; summary: { disk: { total: number; by_level: Record<string, number> }; memory: { nodes: number; dimms: number; by_level: Record<string, number> } } };
 function useHardwareHead() {
   const [head, setHead] = useState<HardwareFleetHead | null>(null);
   const [failed, setFailed] = useState(false);
+  const monitor = useMemorySignals(true);
   useEffect(() => {
     const controller = new AbortController();
-    fetchJSON('/api/v1/hardware/fleet?summary=1', controller.signal).then(payload => { if (!controller.signal.aborted) setHead(payload.data || null); }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
+    fetchJSON('/api/v1/hardware/fleet?summary=overview', controller.signal)
+      .then(({ data }) => { if (!controller.signal.aborted) setHead(data); })
+      .catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => controller.abort();
   }, []);
-  return { head, failed };
+
+  const memory = useMemo(() => head ? overviewMemory(head, monitor?.events || []) : undefined, [head, monitor]);
+  return { head, memory, failed, incomplete: monitor?.incomplete };
 }
-function StatusCard({ icon, label, value, unit, parts, total, note, onOpen }: { icon: ReactNode; label: string; value: string; unit?: string; parts: { label: string; value: number; tone: string }[]; total?: number; note: string; onOpen: () => void }) {
-  const flagged = parts.reduce((a, p) => a + p.value, 0);
+function StatusCard({ icon, label, value, unit, parts, total, note, onOpen, percentages, barLabel }: {
+  icon: ReactNode; label: string; value: string; unit?: string; parts: StatusPart[]; total?: number;
+  note: string; onOpen: () => void; percentages?: boolean; barLabel?: string;
+}) {
+  const segments = statusSegments(parts, total);
+  const description = parts.map(p => `${p.label} ${p.value} (${share(p.value, total)})`).join(' · ');
   return <button type="button" className="card status-card" onClick={onOpen}>
     <header>{icon}<span>{label}</span><ChevronRight size={14} /></header>
     <strong>{value}{unit && <em>{unit}</em>}</strong>
-    {total ? <div className="status-bar" aria-hidden="true">{parts.filter(p => p.value > 0).map(p => <i key={p.label} className={`tone-${p.tone}`} style={{ width: `${Math.max(1.5, p.value / total * 100)}%` }} />)}{flagged === 0 && <i className="tone-healthy" style={{ width: '100%' }} />}</div> : null}
-    <div className="status-parts">{parts.map(part => <span key={part.label} className={part.value ? `tone-${part.tone}` : 'tone-zero'}><b>{part.value}</b>{part.label}</span>)}</div>
+    {segments.length > 0 && <div className="status-bar" role="img" aria-label={description} title={[barLabel, description].filter(Boolean).join(' · ')}>
+      {segments.map(p => <i key={p.tone} className={`tone-${p.tone}`} style={{ flexGrow: p.value }} />)}
+    </div>}
+    <div className="status-parts" title={barLabel}>{parts.map(part => <span key={part.label} className={part.value ? `tone-${part.tone}` : 'tone-zero'}>
+      <b>{percentages ? share(part.value, total) : part.value}</b>{part.label}
+    </span>)}</div>
     <small>{note}</small>
   </button>;
 }
 function Overview({ tx, faults, faultSummary, loading, summary, models, healthSummary, inventoryError, navigate }: { tx: Tx; faults: FaultEvent[]; faultSummary: FaultEventSummary | null; hosts: number; loading: boolean; summary: FleetSummary | null; models: { model: string; short: string; count: number }[]; healthSummary: HealthSummary | null; inventoryError: boolean; navigate: (p: PageId, view?: string) => void }) {
-  const { head, failed } = useHardwareHead();
+  const { head, memory, failed, incomplete } = useHardwareHead();
   const gpuTotal = summary?.gpus.total;
   const level = (counts: Record<string, number> | undefined) => [
     { label: tx('严重', 'critical'), value: counts?.critical || 0, tone: 'danger' },
@@ -433,14 +459,23 @@ function Overview({ tx, faults, faultSummary, loading, summary, models, healthSu
     { label: tx('关注', 'attention'), value: counts?.attention || 0, tone: 'info' },
   ];
   const healthyShare = healthSummary && healthSummary.scored ? ((healthSummary.by_level.healthy || 0) / healthSummary.scored * 100).toFixed(1) : '—';
-  const coverage = head ? (head.coverage.collected / Math.max(1, head.coverage.nodes_total) * 100).toFixed(1) : '—';
+  const coverage = head?.coverage.nodes_total ? (head.coverage.collected / head.coverage.nodes_total * 100).toFixed(1) : '—';
   const hwNote = failed ? tx('硬件快照不可用', 'Hardware snapshot unavailable') : tx('加载中', 'Loading');
   return <div className="grid">
     <div className="span-12 status-grid">
       <StatusCard icon={<Cpu size={17} />} label={tx('GPU 健康', 'GPU health')} value={healthyShare} unit="%" parts={level(healthSummary?.by_level)} total={healthSummary?.scored} note={healthSummary ? tx(`${healthSummary.scored} 张卡已评分，${healthSummary.unknown} 张无数据`, `${healthSummary.scored} scored, ${healthSummary.unknown} without data`) : tx('加载中', 'Loading')} onOpen={() => navigate('gpu', 'health')} />
-      <StatusCard icon={<MemoryStick size={17} />} label={tx('内存', 'Memory')} value={head ? String(head.summary.memory.nodes) : '—'} unit={tx('节点', 'nodes')} parts={level(head?.summary.memory.by_level)} total={head?.summary.memory.nodes} note={head ? tx(`共 ${head.summary.memory.dimms} 根内存条`, `${head.summary.memory.dimms} DIMMs`) : hwNote} onOpen={() => navigate('memory')} />
-      <StatusCard icon={<HardDrive size={17} />} label={tx('硬盘', 'Disks')} value={head ? String(head.summary.disk.total) : '—'} unit={tx('块', 'disks')} parts={level(head?.summary.disk.by_level)} total={head?.summary.disk.total} note={head ? tx('SSD / HDD / NVMe，SMART 日采', 'SSD / HDD / NVMe, daily SMART') : hwNote} onOpen={() => navigate('disk')} />
-      <StatusCard icon={<Database size={17} />} label={tx('硬件采集覆盖', 'Hardware coverage')} value={coverage} unit="%" parts={head ? [{ label: tx('已采集', 'collected'), value: head.coverage.collected, tone: 'healthy' }, { label: tx('未采集', 'missing'), value: head.coverage.nodes_total - head.coverage.collected, tone: 'warning' }] : []} note={head ? tx(`监控范围内 ${head.coverage.nodes_total} 个算力节点`, `${head.coverage.nodes_total} compute nodes in scope`) : hwNote} onOpen={() => navigate('data', 'hardware')} />
+      <StatusCard icon={<MemoryStick size={17} />} label={tx('内存', 'Memory')} value={head ? String(head.summary.memory.dimms) : '—'} unit={tx('条', 'DIMMs')}
+        parts={memory ? level(memory.by_level) : []} total={memory?.nodes} barLabel={tx('告警按节点统计', 'Alerts by node')}
+        note={memory ? (incomplete ? tx('DDR4 DDR5 · 监控数据不完整', 'DDR4 DDR5 · Partial monitoring') : 'DDR4 DDR5') : hwNote}
+        onOpen={() => navigate('memory', 'hits')} />
+      <StatusCard icon={<HardDrive size={17} />} label={tx('硬盘', 'Disks')} value={head ? String(head.summary.disk.total) : '—'} unit={tx('块', 'disks')}
+        parts={level(head?.summary.disk.by_level)} total={head?.summary.disk.total} note={head ? 'SSD / HDD / NVMe' : hwNote} onOpen={() => navigate('disk')} />
+      <StatusCard icon={<Database size={17} />} label={tx('硬件采集覆盖', 'Hardware coverage')} value={coverage} unit="%" total={head?.coverage.nodes_total} percentages
+        parts={head ? [{ label: tx('已采集', 'collected'), value: head.coverage.collected, tone: 'healthy' },
+          { label: tx('未采集', 'missing'), value: head.coverage.nodes_total - head.coverage.collected, tone: 'warning' }] : []}
+        note={head ? tx(`已采集 ${head.coverage.collected} / ${head.coverage.nodes_total} 台，未采集 ${head.coverage.nodes_total - head.coverage.collected} 台`,
+          `${head.coverage.collected} / ${head.coverage.nodes_total} collected, ${head.coverage.nodes_total - head.coverage.collected} missing`) : hwNote}
+        onOpen={() => navigate('data', 'hardware')} />
     </div>
     <Card className="span-8 overview-events"><CardHead title={tx('GPU 事件', 'GPU events')} action={<span className="card-head-actions"><Badge value={tx(`${faultSummary?.open ?? '—'} 未恢复 · ${faultSummary?.xid_24h ?? 0} 次 XID，${(faultSummary?.open_by_severity.critical || 0) + (faultSummary?.xid_24h_by_severity?.critical || 0)} 严重`, `${faultSummary?.open ?? '—'} open · ${faultSummary?.xid_24h ?? 0} XID, ${(faultSummary?.open_by_severity.critical || 0) + (faultSummary?.xid_24h_by_severity?.critical || 0)} critical`)} kind={(faultSummary?.open_by_severity.critical || 0) + (faultSummary?.xid_24h_by_severity?.critical || 0) ? 'danger' : 'neutral'} /><button className="link" onClick={() => navigate('gpu', 'events')}>{tx('全部', 'View all')}<ChevronRight size={13} /></button></span>} /><FaultEventList tx={tx} items={faults.slice(0, 8)} /></Card>
     <Card className="span-4 fleet-card overview-fleet"><CardHead title={tx('GPU 型号', 'GPU models')} action={<Badge value={inventoryError ? tx('资产接口异常', 'Inventory error') : loading ? tx('加载中', 'Loading') : tx(`${gpuTotal ?? '—'} 卡 / ${summary?.nodes.total ?? '—'} 节点`, `${gpuTotal ?? '—'} GPUs / ${summary?.nodes.total ?? '—'} nodes`)} kind={inventoryError ? 'warning' : 'info'} />} /><div className="fleet-list">{models.map(x => <div key={x.model}><span><b>{x.short}</b><small>{x.model}</small></span><div><i style={{ width: `${gpuTotal ? x.count / gpuTotal * 100 : 0}%` }} /></div><strong>{x.count}</strong></div>)}{models.length === 0 && <Empty tx={tx} title={tx('无资产数据', 'No inventory data')} />}</div></Card>
@@ -466,7 +501,7 @@ function Issues({ tx, view, summary, rows, meta, page, loading, category, setCat
       [tx('遗留问题', 'Remaining'), summary?.remaining ?? '—', tx('待处理与处理中', 'OPEN + IN PROGRESS'), AlertTriangle, 'remaining'],
       [tx('当前仍被检测', 'Actively Detected'), summary?.active_detection ?? '—', tx('自动检测源仍异常', 'SOURCE STILL ACTIVE'), ShieldAlert, ''],
     ].map(([label, value, note, Icon, statusFilter]) => { const I = Icon as typeof ClipboardList; return <button className="issue-stat" key={String(label)} onClick={() => { setStatus(String(statusFilter)); setCategory(''); }}><I size={18} /><span>{String(label)}</span><strong>{String(value)}</strong><small>{String(note)}</small></button>; })}
-    <Card className="span-12"><CardHead code="CATEGORIES" title={tx('问题分类', 'Issue Categories')} action={<div className="table-actions"><Badge value={`${summary?.remaining || 0} REMAINING`} kind="info" /><Badge value={`${summary?.training_eligible || 0} TRAINING`} kind={(summary?.training_eligible || 0) > 0 ? 'healthy' : 'neutral'} /><a className="link training-export" href="/api/v1/issues/training-data?download=1" download><Download size={13} />{tx('导出训练数据', 'Export training data')}</a></div>} /><div className="issue-categories"><button className={!category ? 'active' : ''} onClick={() => setCategory('')}><span className="issue-category-icon"><Layers3 size={21} /></span><b>{tx('全部问题', 'All Issues')}</b><strong>{summary?.remaining || 0}</strong><small>remaining</small></button>{categories.map(([key, label, Icon]) => <button key={key} className={category === key ? 'active' : ''} onClick={() => setCategory(key)}><span className="issue-category-icon"><Icon size={21} /></span><b>{label}</b><strong>{summary?.remaining_by_category?.[key] || 0}</strong><small>{key}</small></button>)}</div></Card>
+    <Card className="span-12"><CardHead code="CATEGORIES" title={tx('问题分类', 'Issue Categories')} action={<div className="table-actions"><Badge value={`${summary?.remaining || 0} REMAINING`} kind="info" /></div>} /><div className="issue-categories"><button className={!category ? 'active' : ''} onClick={() => setCategory('')}><span className="issue-category-icon"><Layers3 size={21} /></span><b>{tx('全部问题', 'All Issues')}</b><strong>{summary?.remaining || 0}</strong><small>remaining</small></button>{categories.map(([key, label, Icon]) => <button key={key} className={category === key ? 'active' : ''} onClick={() => setCategory(key)}><span className="issue-category-icon"><Icon size={21} /></span><b>{label}</b><strong>{summary?.remaining_by_category?.[key] || 0}</strong><small>{key}</small></button>)}</div></Card>
     <Card className="span-12"><div className="toolbar issue-toolbar"><label><Search size={15} /><input value={query} onChange={event => setQuery(event.target.value)} placeholder={tx('节点 / GPU / 类型 / 描述', 'Node / GPU / type / description')} /></label><label className="select"><Filter size={15} /><select value={status} onChange={event => setStatus(event.target.value)}><option value="">{tx('全部状态', 'All status')}</option><option value="remaining">{tx('遗留问题', 'REMAINING')}</option><option value="open">OPEN</option><option value="in_progress">IN PROGRESS</option><option value="resolved">RESOLVED</option><option value="ignored">IGNORED</option></select></label><span>{loading ? tx('同步中', 'Syncing') : `${start}–${end} / ${meta.total}`}</span></div><div className="table-wrap"><table className="issue-table"><thead><tr><th>{tx('分类 / 类型', 'Category / Type')}</th><th>{tx('问题', 'Issue')}</th><th>{tx('对象', 'Entity')}</th><th>{tx('级别', 'Severity')}</th><th>{tx('处理状态', 'Workflow')}</th><th>{tx('检测状态', 'Detection')}</th><th>{tx('最近发现', 'Last Seen')}</th><th /></tr></thead><tbody>{rows.map(issue => <tr key={issue.id}><td><b>{categoryName(issue.category)}</b><small><code>{issue.issue_type}</code></small></td><td><b>{issue.title}</b><small>{issue.description || '—'}</small></td><td><b>{issue.node_ip || issue.entity_key}</b><small><code>{issue.gpu_uuid || issue.entity_type}</code></small></td><td><Badge value={issue.severity.toUpperCase()} kind={tone(issue.severity)} /></td><td><Badge value={issue.status.toUpperCase()} kind={issueTone(issue.status)} /></td><td><Badge value={issue.detection_state.toUpperCase()} kind={issue.detection_state === 'active' ? 'warning' : 'healthy'} /></td><td>{time(issue.last_detected_at, lang)}</td><td><button className="link" onClick={() => select(issue.id)}>{tx('详情与处置', 'Resolve')}<ChevronRight size={13} /></button></td></tr>)}</tbody></table>{rows.length === 0 && <Empty tx={tx} title={tx('没有匹配的问题', 'No matching issues')} />}</div><div className="ingestion-pagination"><span>{tx(`第 ${page} 页`, `Page ${page}`)}</span><div><button onClick={previousPage} disabled={page <= 1}><ChevronLeft size={15} /></button><button onClick={nextPage} disabled={!meta.has_more}><ChevronRight size={15} /></button></div></div></Card>
   </div>;
 }
@@ -992,7 +1027,7 @@ function Gpus({ tx, view, assets, models, loading, inventoryError, healthScores,
       <section className="health-kpi-panel">
         <header><div><code>HEALTH OUTCOME</code><h2>{tx('核心健康', 'Core Health')}</h2></div><small>{tx('规则评分结果；UNKNOWN 不参与平均分', 'Rule outcomes; UNKNOWN is excluded from the average')}</small></header>
         <div className="health-kpi-grid">
-          {[[tx('已评分平均分', 'Scored average'), healthSummary ? healthSummary.average_score.toFixed(1) : '—', `${scoredCoverage} · ${tx('未知已排除', 'UNKNOWN EXCLUDED')}`, CircleGauge], [tx('风险卡', 'At-risk GPUs'), String(riskCount), 'ATTENTION + WARNING + CRITICAL', ShieldAlert], [tx('数据未知', 'Unknown'), String(healthSummary?.unknown ?? '—'), tx('指标不足，分数为空', 'INSUFFICIENT DATA · SCORE NULL'), AlertTriangle], [tx('规则命中', 'Rule hits'), String(healthSummary?.latest_run?.rule_hit_count ?? '—'), healthSummary?.latest_run?.rule_version || 'WAITING', Activity]].map(([label, value, note, Icon]) => { const I = Icon as typeof Cpu; return <Card className="metric" key={String(label)}><I size={18} /><span>{String(label)}</span><strong>{String(value)}</strong><small>{String(note)}</small></Card>; })}
+          {[[tx('已评分平均分', 'Scored average'), healthSummary ? floorScore(healthSummary.average_score) : '—', `${scoredCoverage} · ${tx('未知已排除', 'UNKNOWN EXCLUDED')}`, CircleGauge], [tx('风险卡', 'At-risk GPUs'), String(riskCount), 'ATTENTION + WARNING + CRITICAL', ShieldAlert], [tx('数据未知', 'Unknown'), String(healthSummary?.unknown ?? '—'), tx('指标不足，分数为空', 'INSUFFICIENT DATA · SCORE NULL'), AlertTriangle], [tx('规则命中', 'Rule hits'), String(healthSummary?.latest_run?.rule_hit_count ?? '—'), healthSummary?.latest_run?.rule_version || 'WAITING', Activity]].map(([label, value, note, Icon]) => { const I = Icon as typeof Cpu; return <Card className="metric" key={String(label)}><I size={18} /><span>{String(label)}</span><strong>{String(value)}</strong><small>{String(note)}</small></Card>; })}
         </div>
       </section>
       <Card className="span-12"><CardHead code="RISK QUEUE" title={tx('GPU 健康风险', 'GPU Health Risks')} action={<Badge value={`${risky.length} / ${healthScores.length}`} kind={risky.length ? 'warning' : 'healthy'} />} /><div className="table-wrap"><table className="health-table"><thead><tr><th>{tx('节点 / GPU', 'Node / GPU')}</th><th>{tx('型号', 'Model')}</th><th>{tx('分数', 'Score')}</th><th>{tx('级别', 'Level')}</th><th>{tx('置信度', 'Confidence')}</th><th>{tx('健康领域分数', 'Health Domain Scores')}</th><th>{tx('详情', 'Details')}</th><th>{tx('计算时间', 'Evaluated')}</th></tr></thead><tbody>{risky.map(score => <tr key={score.gpu_asset_id}><td><b>{score.node_ip} · GPU {score.gpu_index}</b><small><code>{score.gpu_uuid}</code></small></td><td>{score.model_name}</td><td className="score-cell"><strong className="score-value">{score.score ?? '—'}</strong></td><td><Badge value={score.level.toUpperCase()} kind={tone(score.level)} /></td><td><Badge value={score.data_confidence} kind={score.data_confidence === 'A' ? 'healthy' : score.data_confidence === 'B' ? 'info' : score.data_confidence === 'C' ? 'warning' : 'danger'} /></td><td><div className="domain-scores">{dims.map(domain => <span key={domain.code}><b>{domain.code} {domain.name}</b><strong>{score[domain.score]}</strong></span>)}</div></td><td><small>{(score.evidence || []).join(' · ')}</small><small>{tx('取值来源', 'Selected sources')}: {(score.sources_available || []).join(' + ') || '—'} · fallback {score.fallback_metric_count || 0}</small></td><td>{time(score.evaluated_at, lang)}</td></tr>)}</tbody></table>{!loading && healthScores.length === 0 && <Empty tx={tx} title={tx('等待首次健康评分', 'Waiting for first health evaluation')} />}</div></Card>
@@ -1222,12 +1257,8 @@ function LXOPAssetSettings({ tx }: { tx: Tx }) {
         <label><span>{tx('集群数据中心 ID', 'Cluster data center ID')}<small>{oauth ? 'X-Dc-Id' : 'dataCenterId'}</small></span><input value={config.data_center_id} onChange={event => update('data_center_id', event.target.value)} /></label>
         {oauth ? <>
           <label><span>{tx('设备所属机房', 'Asset data center')}<small>assetDataCenterId</small></span>
-            <select value={config.asset_data_center_id} onChange={event => update('asset_data_center_id', event.target.value)}>
-              <option value="">{tx('兼容模式 · 按旧数据中心 ID 核对全量列表', 'Legacy · filter full list by cluster ID')}</option>
-              <option value="5ffbc4d0-daab-4cf5-9d61-0f37c39c98ea">{tx('算力小镇', 'Compute Town')}</option>
-              <option value="3e77ca12-042f-4b10-82d4-27d12c64064c">{tx('中卫电信', 'Zhongwei Telecom')}</option>
-              <option value="068ac402-72e0-4f03-8d7b-255e09430525">{tx('银川滨河', 'Yinchuan Binhe')}</option>
-            </select></label>
+            <input value={config.asset_data_center_id} onChange={event => update('asset_data_center_id', event.target.value)}
+              placeholder={tx('留空按旧数据中心 ID 核对', 'Leave blank to use the legacy cluster ID')} /></label>
           <label><span>{tx('Token 接口', 'Token endpoint')}</span><input aria-label={tx('Token 接口', 'Token endpoint')} value={config.token_url} onChange={event => update('token_url', event.target.value)} placeholder="https://host/openapi/v1/oauth/token" /></label>
           <label><span>Client ID<small>{config.client_id_configured ? tx('已配置 · 留空保持', 'CONFIGURED · BLANK KEEPS CURRENT') : tx('首次配置必填', 'REQUIRED INITIALLY')}</small></span><input aria-label="Client ID" type="password" autoComplete="off" value={clientID} onChange={event => setClientID(event.target.value)} /></label>
           <label><span>Client Secret<small>{config.client_secret_configured ? tx('已加密保存 · 留空保持', 'ENCRYPTED · BLANK KEEPS CURRENT') : tx('首次配置必填', 'REQUIRED INITIALLY')}</small></span><input aria-label="Client Secret" type="password" autoComplete="new-password" value={clientSecret} onChange={event => setClientSecret(event.target.value)} /></label>
@@ -1262,7 +1293,6 @@ function UnderConstruction({ tx, view }: { tx: Tx; view: string }) {
     inspection: ['按运维技能对节点做只读检查（GPU / 内存 / 硬盘 / 网络 / 日志），输出结论与证据，不做任何变更。', 'Skill-driven read-only node checks (GPU / memory / disk / network / logs) with conclusions and evidence; no changes.'],
     diagnosis: ['把硬件事件、规则命中、节点证据串起来做故障定位，给出可能原因、置信度与下一步核查建议。', 'Correlate hardware events, rule hits and node evidence to localize faults, with likely causes, confidence and next checks.'],
     assistant: ['对话式查询机队状态、生成处理建议与工单草稿；任何写操作需人工确认。', 'Conversational fleet queries, suggested actions and ticket drafts; any write action needs human approval.'],
-    skills: ['运维技能目录：每个技能声明触发条件、只读命令白名单与输出格式，带版本。', 'Ops skill catalog: each skill declares triggers, a read-only command allowlist and output format, versioned.'],
   };
   const text = plan[view] || plan.inspection;
   return <div className="grid"><Card className="span-12"><div className="empty construction"><Construction size={22} /><b>{tx('建设中', 'In development')}</b><span>{tx(text[0], text[1])}</span></div></Card></div>;
@@ -1285,19 +1315,18 @@ function IssueDrawer({ tx, detail, lang, close, saved }: { tx: Tx; detail: Issue
   const [process, setProcess] = useState('');
   const [result, setResult] = useState('');
   const [operator, setOperator] = useState('');
-  const [trainingEligible, setTrainingEligible] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const submit = async () => {
     setSaving(true); setError('');
     try {
-      const response = await fetch(`/api/v1/issues/${issue.id}/resolution`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status, root_cause: rootCause, solution, resolution_process: process, result, operator, training_eligible: trainingEligible, evidence: [] }) });
+      const response = await fetch(`/api/v1/issues/${issue.id}/resolution`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status, root_cause: rootCause, solution, resolution_process: process, result, operator, evidence: [] }) });
       if (!response.ok) { const payload = await response.json().catch(() => null); throw new Error(payload?.error?.message || `HTTP ${response.status}`); }
-      setRootCause(''); setSolution(''); setProcess(''); setResult(''); setTrainingEligible(false); saved();
+      setRootCause(''); setSolution(''); setProcess(''); setResult(''); saved();
     } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
     finally { setSaving(false); }
   };
-  return <motion.div className="drawer-layer" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><button className="drawer-bg" onClick={close} /><motion.aside className="drawer issue-drawer" initial={{ x: '100%' }} animate={{ x: 0 }} exit={{ x: '100%' }}><header><div><span>ISSUE / #{issue.id} · {issue.category.toUpperCase()}</span><h2>{issue.title}</h2></div><button className="icon-btn" onClick={close}><X size={17} /></button></header><div className="drawer-body"><div className="drawer-meta"><Badge value={issue.severity.toUpperCase()} kind={tone(issue.severity)} /><Badge value={issue.status.toUpperCase()} kind={issueTone(issue.status)} /><Badge value={issue.detection_state.toUpperCase()} kind={issue.detection_state === 'active' ? 'warning' : 'healthy'} /><time>{time(issue.last_detected_at, lang)}</time></div><div className="detail-grid">{[[tx('节点', 'Node'), issue.node_ip], ['GPU UUID', issue.gpu_uuid], [tx('对象', 'Entity'), `${issue.entity_type} / ${issue.entity_key}`], [tx('检测来源', 'Detection Source'), issue.detection_source]].map(item => <div key={item[0]}><small>{item[0]}</small><b>{item[1] || '—'}</b></div>)}</div><section><CardHead code="EVIDENCE" title={tx('问题描述', 'Problem Evidence')} /><p className="muted">{issue.description || '—'}</p></section>{nodeEvidence ? <section><CardHead code="RECOVERY EVIDENCE" title={tx('节点恢复只读证据', 'Post-recovery Read-only Evidence')} action={<Badge value={nodeEvidence.status.toUpperCase()} kind={nodeEvidence.status === 'completed' ? 'healthy' : nodeEvidence.status === 'waiting_recovery' ? 'info' : 'warning'} />} /><div className="recovery-evidence-banner"><ShieldCheck size={17} /><span><b>{tx('以下为采集证据，不是自动根因结论', 'Collected evidence, not an automatic root-cause conclusion')}</b><small>#{nodeEvidence.id} · {nodeEvidence.trigger} · {nodeEvidence.read_only ? 'READ-ONLY' : 'EXECUTION UNKNOWN'}{nodeEvidence.retry_of_collection_id ? ` · RETRY OF #${nodeEvidence.retry_of_collection_id}` : ''} · {time(nodeEvidence.finished_at || nodeEvidence.started_at, lang)}</small></span></div>{nodeEvidence.status === 'waiting_recovery' ? <p className="muted">{tx('节点仍不可连接；恢复为可访问状态后将自动补采。', 'The node is still unreachable; evidence will be collected automatically after it becomes accessible.')}</p> : <div className="recovery-evidence-records">{(nodeEvidence.records || []).map(record => <article key={record.id}><header><code>{record.command_id}</code><Badge value={record.status.toUpperCase()} kind={record.status === 'completed' ? 'healthy' : 'warning'} /><small>{record.kind.toUpperCase()} · {record.output_bytes} B{record.truncated ? ' · TRUNCATED' : ''}</small></header><pre>{record.output || tx('无输出', 'No output')}</pre></article>)}{(nodeEvidence.records || []).length === 0 && <p className="muted">{nodeEvidence.failure_code ? `${tx('采集失败', 'Collection failed')}: ${nodeEvidence.failure_code}` : tx('暂无证据记录', 'No evidence records')}</p>}</div>}</section> : issue.issue_type === 'node_state' ? <section><CardHead code="RECOVERY EVIDENCE" title={tx('节点恢复只读证据', 'Post-recovery Read-only Evidence')} /><p className="muted">{issue.detection_state === 'active' ? tx('节点仍处于失联状态；恢复后将自动采集启动历史、GPU 快照和时间窗内核日志。', 'The node is still unavailable. Boot history, GPU snapshots, and bounded kernel logs will be collected automatically after recovery.') : tx('该问题暂无关联的恢复证据任务。', 'No post-recovery evidence collection is linked to this issue yet.')}</p></section> : null}<section><CardHead code="HUMAN FEEDBACK" title={tx('补充原因与解决过程', 'Root Cause & Resolution')} /><div className="resolution-form"><label>{tx('处理状态', 'Status')}<select value={status} onChange={event => setStatus(event.target.value)}><option value="open">OPEN</option><option value="in_progress">IN PROGRESS</option><option value="resolved">RESOLVED</option><option value="ignored">IGNORED</option></select></label><label>{tx('根本原因', 'Root cause')}<textarea value={rootCause} onChange={event => setRootCause(event.target.value)} placeholder={tx('问题为什么发生？需写证据，不只写现象', 'Why did it happen? Record evidence, not only symptoms.')} /></label><label>{tx('解决方案', 'Solution')}<textarea value={solution} onChange={event => setSolution(event.target.value)} placeholder={tx('采用了什么修复方案？', 'What remediation was chosen?')} /></label><label>{tx('解决过程', 'Resolution process')}<textarea value={process} onChange={event => setProcess(event.target.value)} placeholder={tx('按顺序记录操作、验证与回滚点', 'Record actions, validation and rollback points in order.')} /></label><label>{tx('处理结果', 'Result')}<textarea value={result} onChange={event => setResult(event.target.value)} placeholder={tx('是否恢复、如何验证、是否遗留风险', 'Recovery state, validation evidence and remaining risk.')} /></label><label>{tx('处理人', 'Operator')}<input value={operator} onChange={event => setOperator(event.target.value)} placeholder={tx('姓名或工号', 'Name or operator ID')} /></label><label className="training-check"><input type="checkbox" checked={trainingEligible} onChange={event => { setTrainingEligible(event.target.checked); if (event.target.checked) setStatus('resolved'); }} /><span>{tx('内容完整且已脱敏，可进入 AI/Skill 训练数据集', 'Complete and sanitized; eligible for AI/Skill training dataset')}</span></label>{error && <p className="form-error">{error}</p>}<button className="primary-action" onClick={submit} disabled={saving}>{saving ? tx('保存中…', 'Saving…') : tx('保存处置记录', 'Save resolution')}</button></div></section><section><CardHead code="HISTORY" title={tx('处置历史', 'Resolution History')} action={<Badge value={`${detail.resolutions.length} RECORDS`} kind="info" />} /><div className="resolution-history">{detail.resolutions.map(item => <article key={item.id}><header><Badge value={item.status.toUpperCase()} kind={issueTone(item.status)} /><b>{item.operator}</b><time>{time(item.created_at, lang)}</time>{item.training_eligible && <Badge value="TRAINING" kind="info" />}</header><p><strong>{tx('原因', 'Cause')}:</strong> {item.root_cause || '—'}</p><p><strong>{tx('方案', 'Solution')}:</strong> {item.solution || '—'}</p><p><strong>{tx('过程', 'Process')}:</strong> {item.resolution_process || '—'}</p><p><strong>{tx('结果', 'Result')}:</strong> {item.result || '—'}</p></article>)}{detail.resolutions.length === 0 && <p className="muted">{tx('尚无人工处置记录', 'No human resolution records yet')}</p>}</div></section></div></motion.aside></motion.div>;
+  return <motion.div className="drawer-layer" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}><button className="drawer-bg" onClick={close} /><motion.aside className="drawer issue-drawer" initial={{ x: '100%' }} animate={{ x: 0 }} exit={{ x: '100%' }}><header><div><span>ISSUE / #{issue.id} · {issue.category.toUpperCase()}</span><h2>{issue.title}</h2></div><button className="icon-btn" onClick={close}><X size={17} /></button></header><div className="drawer-body"><div className="drawer-meta"><Badge value={issue.severity.toUpperCase()} kind={tone(issue.severity)} /><Badge value={issue.status.toUpperCase()} kind={issueTone(issue.status)} /><Badge value={issue.detection_state.toUpperCase()} kind={issue.detection_state === 'active' ? 'warning' : 'healthy'} /><time>{time(issue.last_detected_at, lang)}</time></div><div className="detail-grid">{[[tx('节点', 'Node'), issue.node_ip], ['GPU UUID', issue.gpu_uuid], [tx('对象', 'Entity'), `${issue.entity_type} / ${issue.entity_key}`], [tx('检测来源', 'Detection Source'), issue.detection_source]].map(item => <div key={item[0]}><small>{item[0]}</small><b>{item[1] || '—'}</b></div>)}</div><section><CardHead code="EVIDENCE" title={tx('问题描述', 'Problem Evidence')} /><p className="muted">{issue.description || '—'}</p></section>{nodeEvidence ? <section><CardHead code="RECOVERY EVIDENCE" title={tx('节点恢复只读证据', 'Post-recovery Read-only Evidence')} action={<Badge value={nodeEvidence.status.toUpperCase()} kind={nodeEvidence.status === 'completed' ? 'healthy' : nodeEvidence.status === 'waiting_recovery' ? 'info' : 'warning'} />} /><div className="recovery-evidence-banner"><ShieldCheck size={17} /><span><b>{tx('以下为采集证据，不是自动根因结论', 'Collected evidence, not an automatic root-cause conclusion')}</b><small>#{nodeEvidence.id} · {nodeEvidence.trigger} · {nodeEvidence.read_only ? 'READ-ONLY' : 'EXECUTION UNKNOWN'}{nodeEvidence.retry_of_collection_id ? ` · RETRY OF #${nodeEvidence.retry_of_collection_id}` : ''} · {time(nodeEvidence.finished_at || nodeEvidence.started_at, lang)}</small></span></div>{nodeEvidence.status === 'waiting_recovery' ? <p className="muted">{tx('节点仍不可连接；恢复为可访问状态后将自动补采。', 'The node is still unreachable; evidence will be collected automatically after it becomes accessible.')}</p> : <div className="recovery-evidence-records">{(nodeEvidence.records || []).map(record => <article key={record.id}><header><code>{record.command_id}</code><Badge value={record.status.toUpperCase()} kind={record.status === 'completed' ? 'healthy' : 'warning'} /><small>{record.kind.toUpperCase()} · {record.output_bytes} B{record.truncated ? ' · TRUNCATED' : ''}</small></header><pre>{record.output || tx('无输出', 'No output')}</pre></article>)}{(nodeEvidence.records || []).length === 0 && <p className="muted">{nodeEvidence.failure_code ? `${tx('采集失败', 'Collection failed')}: ${nodeEvidence.failure_code}` : tx('暂无证据记录', 'No evidence records')}</p>}</div>}</section> : issue.issue_type === 'node_state' ? <section><CardHead code="RECOVERY EVIDENCE" title={tx('节点恢复只读证据', 'Post-recovery Read-only Evidence')} /><p className="muted">{issue.detection_state === 'active' ? tx('节点仍处于失联状态；恢复后将自动采集启动历史、GPU 快照和时间窗内核日志。', 'The node is still unavailable. Boot history, GPU snapshots, and bounded kernel logs will be collected automatically after recovery.') : tx('该问题暂无关联的恢复证据任务。', 'No post-recovery evidence collection is linked to this issue yet.')}</p></section> : null}<section><CardHead code="HUMAN FEEDBACK" title={tx('补充原因与解决过程', 'Root Cause & Resolution')} /><div className="resolution-form"><label>{tx('处理状态', 'Status')}<select value={status} onChange={event => setStatus(event.target.value)}><option value="open">OPEN</option><option value="in_progress">IN PROGRESS</option><option value="resolved">RESOLVED</option><option value="ignored">IGNORED</option></select></label><label>{tx('根本原因', 'Root cause')}<textarea value={rootCause} onChange={event => setRootCause(event.target.value)} placeholder={tx('问题为什么发生？需写证据，不只写现象', 'Why did it happen? Record evidence, not only symptoms.')} /></label><label>{tx('解决方案', 'Solution')}<textarea value={solution} onChange={event => setSolution(event.target.value)} placeholder={tx('采用了什么修复方案？', 'What remediation was chosen?')} /></label><label>{tx('解决过程', 'Resolution process')}<textarea value={process} onChange={event => setProcess(event.target.value)} placeholder={tx('按顺序记录操作、验证与回滚点', 'Record actions, validation and rollback points in order.')} /></label><label>{tx('处理结果', 'Result')}<textarea value={result} onChange={event => setResult(event.target.value)} placeholder={tx('是否恢复、如何验证、是否遗留风险', 'Recovery state, validation evidence and remaining risk.')} /></label><label>{tx('处理人', 'Operator')}<input value={operator} onChange={event => setOperator(event.target.value)} placeholder={tx('姓名或工号', 'Name or operator ID')} /></label>{error && <p className="form-error">{error}</p>}<button className="primary-action" onClick={submit} disabled={saving}>{saving ? tx('保存中…', 'Saving…') : tx('保存处置记录', 'Save resolution')}</button></div></section><section><CardHead code="HISTORY" title={tx('处置历史', 'Resolution History')} action={<Badge value={`${detail.resolutions.length} RECORDS`} kind="info" />} /><div className="resolution-history">{detail.resolutions.map(item => <article key={item.id}><header><Badge value={item.status.toUpperCase()} kind={issueTone(item.status)} /><b>{item.operator}</b><time>{time(item.created_at, lang)}</time></header><p><strong>{tx('原因', 'Cause')}:</strong> {item.root_cause || '—'}</p><p><strong>{tx('方案', 'Solution')}:</strong> {item.solution || '—'}</p><p><strong>{tx('过程', 'Process')}:</strong> {item.resolution_process || '—'}</p><p><strong>{tx('结果', 'Result')}:</strong> {item.result || '—'}</p></article>)}{detail.resolutions.length === 0 && <p className="muted">{tx('尚无人工处置记录', 'No human resolution records yet')}</p>}</div></section></div></motion.aside></motion.div>;
 }
 
 function FaultReportDrawer({ tx, report, loading, error, lang, close }: { tx: Tx; report: FaultAnalysisReport | null; loading: boolean; error: string; lang: string; close: () => void }) {
@@ -1327,4 +1356,3 @@ function FaultReportDrawer({ tx, report, loading, error, lang, close }: { tx: Tx
     </motion.aside>
   </motion.div>;
 }
-

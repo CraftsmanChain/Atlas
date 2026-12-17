@@ -1,12 +1,12 @@
-export type PageId = 'overview' | 'gpu' | 'memory' | 'disk' | 'data' | 'ai' | 'settings';
-export const pages: PageId[] = ['overview', 'gpu', 'memory', 'disk', 'data', 'ai', 'settings'];
+export type PageId = 'overview' | 'gpu' | 'memory' | 'disk' | 'data' | 'ai' | 'tools' | 'settings';
+export const pages: PageId[] = ['overview', 'gpu', 'memory', 'disk', 'data', 'ai', 'tools', 'settings'];
 // Pre-2026-11-24 hashes keep working after the navigation was consolidated.
 export const legacyRoutes: Record<string, [PageId, string?]> = {
-  gpus: ['gpu', 'health'], models: ['gpu', 'ranking'], incidents: ['gpu', 'events'], validations: ['gpu', 'degradation'],
+  gpus: ['gpu', 'health'], models: ['gpu', 'health'], incidents: ['gpu', 'events'], validations: ['gpu', 'degradation'],
   hardware: ['memory'], quality: ['data', 'targets'], issues: ['data', 'issues'], about: ['settings', 'platform'],
 };
 // Sections that moved between pages keep their old page/view hash.
-export const movedViews: Record<string, [PageId, string]> = { 'settings/audit': ['data', 'audit'] };
+export const movedViews: Record<string, [PageId, string]> = { 'gpu/ranking': ['gpu', 'health'], 'settings/audit': ['data', 'audit'] };
 export function parseRoute(hash: string): [PageId, string | undefined] {
   const [head, view] = hash.replace(/^#\/?/, '').split('/');
   const moved = movedViews[`${head}/${view}`];
